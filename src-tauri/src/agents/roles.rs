@@ -195,6 +195,19 @@ pub fn research_prompt(outcome: &str, sources: &str) -> (String, String) {
     )
 }
 
+/// The Research prompt when the model may call read-only tools first.
+pub fn research_tools_prompt(outcome: &str, sources: &str, max_calls: usize) -> (String, String) {
+    let (system, user) = research_prompt(outcome, sources);
+    (
+        format!(
+            "{system} Before answering you may call the read-only tools (read_file, list_dir, search, find_symbol, \
+             git_status) to inspect more of the project, at most {max_calls} calls in total. Tools cannot change \
+             anything. Cite files you read by path. When you are done, reply with the JSON object only."
+        ),
+        user,
+    )
+}
+
 pub fn architect_prompt(outcome: &str, project: &str, structure: &str, research: &str, sources: &str) -> (String, String) {
     let sources = &crate::projects::mask_secrets(sources);
     let os = std::env::consts::OS;

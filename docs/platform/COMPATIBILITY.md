@@ -10,7 +10,7 @@ Evidence levels: **C** compiles · **U** unit/integration tests pass · **R** ru
 | Cancellation and descendant cleanup | U | U (CI, `taskkill /T`) | U (CI) | `killpg` (Unix) / `taskkill /T /F` (Windows); terminals by session | Windows gives programs no chance to clean up |
 | Terminal (PTY) | U, R | U (CI: ConPTY, cmd and PowerShell) | U (CI) | `portable-pty` (openpty / ConPTY); shell from `$SHELL`/account, or pwsh → powershell → cmd | Windows needs 1809+; no per-pane font settings |
 | Git | U, R | U (CI, CRLF checkouts) | U (CI) | System `git`, found on PATH then Git for Windows folders; plain paths (no `\\?\`) | Needs Git installed |
-| Code index and search | U, R | U (CI) | U (CI) | Ignore-aware walk, line-based extractors | Walk errors are not surfaced (roadmap item 5); no file watcher |
+| Code index and search | U, R | U (CI) | U (CI) | Ignore-aware walk, line-based extractors; a walk error fails the build and keeps the previous index; every file outcome counted in an index report (migration 13) | No file watcher or incremental update; files excluded by `.gitignore` are not counted |
 | API keys | R (Keychain) | C | U needs a running Secret Service | `keyring`: Keychain / Credential Manager / Secret Service | Linux without GNOME Keyring or KWallet cannot store keys |
 | Restricted / Isolated execution | U (CI, Seatbelt `sandbox-exec`) | **Not available: refused** | U (CI, bubblewrap required) | `exec/sandbox.rs` | Windows has no backend; Linux needs `bwrap` |
 | Agent pipeline incl. connection pinning | U | C (tests now enabled for Windows, not yet run) | U (CI for 0.2.1; pin tests not yet) | `agents/` | Shell-based agent tests stay Unix-only |
@@ -25,4 +25,4 @@ Evidence levels: **C** compiles · **U** unit/integration tests pass · **R** ru
 | Restricted | Seatbelt profile: writes only to the workspace and temp, credential folders hidden | bubblewrap: read-only system view, writable binds, credential folders hidden, own PID namespace | **Refused** |
 | Isolated | Restricted plus no network | Restricted plus a network namespace | **Refused** |
 
-A saved Restricted or Isolated choice is never weakened when the backend is missing: the command is refused before it starts, and the UI shows that the level is unavailable. There is no Windows backend: AppContainer, job objects with restricted tokens, and Windows Sandbox were not implemented. Claiming isolation there would be false.
+A saved Restricted or Isolated choice is never weakened when the backend is missing: the command is refused before it starts, and the UI shows that the level is unavailable. There is no Windows backend; the options and the plan are in [WINDOWS_SANDBOX.md](WINDOWS_SANDBOX.md).

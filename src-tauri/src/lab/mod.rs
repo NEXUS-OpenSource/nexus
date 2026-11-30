@@ -189,7 +189,7 @@ const KINDS: [KindInfo; 6] = [
         params: &["temperature", "top_p", "top_k", "max_tokens", "seed", "repeat_penalty", "think"],
         summary: "Ollama's own API. Reports model details, load time, token counts and memory use.",
         wire: "ollama",
-        capabilities: STREAM_AND_JSON,
+        capabilities: OLLAMA_CAPS,
         docs_url: "https://github.com/ollama/ollama/blob/main/docs/api.md",
     },
     KindInfo {
@@ -254,10 +254,14 @@ const KINDS: [KindInfo; 6] = [
     },
 ];
 
-/// What every kind supports in NEXUS today. Tool calling, vision and structured-output modes
-/// exist in several of these APIs, but NEXUS does not send them yet, so they are not claimed.
-const STREAM_AND_JSON: &str = "Streaming text in Model Lab; plain JSON replies for agents. NEXUS does not use the \
-                               provider's tool calling, vision or structured-output modes.";
+/// What NEXUS uses from kinds whose tool calling it translates (see `toolcall`).
+const STREAM_AND_JSON: &str = "Streaming text in Model Lab. Agents: the Research agent may call read-only project tools \
+                               (read file, list folder, search, find symbol, Git status) through the provider's tool calling, \
+                               and falls back to plain JSON if the model or server does not support it. Vision and \
+                               structured-output modes are not used.";
+/// Ollama's own API: tool calling is not translated, so agents use plain JSON replies.
+const OLLAMA_CAPS: &str = "Streaming text in Model Lab; plain JSON replies for agents. NEXUS does not use Ollama's \
+                           tool calling, vision or structured-output modes.";
 
 pub fn kind_info(kind: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.kind == kind)

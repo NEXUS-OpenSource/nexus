@@ -21,6 +21,7 @@ mod settings;
 mod stress_tests;
 mod tasks;
 mod terminal;
+mod toolcall;
 
 use tauri::Manager;
 
@@ -133,6 +134,7 @@ pub fn run() {
             platform::feedback::onboarding_finish,
             projects::list_projects,
             projects::add_project,
+            projects::import_project,
             projects::remove_project,
             projects::analyze_project,
             projects::list_dir,

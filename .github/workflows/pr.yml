@@ -84,10 +84,9 @@ jobs:
           npm ci --ignore-scripts
           cargo metadata --locked --format-version 1 --manifest-path src-tauri/Cargo.toml > /dev/null
 
-  # The macOS sandbox backend and the Unix process tests, on the reference platform. Only the
-  # execution modules, to keep macOS runner minutes low.
+  # The full Rust suite on the reference platform, with the macOS sandbox backend required.
   macos-execution:
-    name: Execution isolation (macOS)
+    name: Rust suite and execution isolation (macOS)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,10 +103,12 @@ jobs:
       - run: npm ci
       - name: Build frontend (embedded by the Rust build)
         run: npm run build
-      - name: Execution, environment and secret tests
+      - name: Rust lints (warnings are errors)
+        run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - name: All Rust tests, sandbox required
         env:
           NEXUS_REQUIRE_SANDBOX: "1"
-        run: "cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- exec:: jobs:: secrets:: agents:: tasks::"
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
   website:
     name: Website builds and links resolve

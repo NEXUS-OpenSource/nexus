@@ -6,6 +6,7 @@
 pub(crate) mod binding;
 pub mod engine;
 pub mod roles;
+pub(crate) mod tools;
 pub mod workspace;
 
 use crate::ai::ModelClient;

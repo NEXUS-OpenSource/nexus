@@ -127,6 +127,19 @@ impl ModelClient for BoundClient {
     fn verify(&self, state: &AppState) -> Result<()> {
         check(&state.db.conn(), &self.binding).map(|_| ())
     }
+
+    fn complete_tools<'a>(
+        &'a self,
+        state: &'a AppState,
+        system: String,
+        turns: Vec<crate::toolcall::Turn>,
+        tools: Vec<crate::toolcall::ToolSpec>,
+    ) -> ai::ToolFuture<'a> {
+        Box::pin(async move {
+            let p = check(&state.db.conn(), &self.binding)?;
+            crate::toolcall::complete(state, p, &self.binding.model, &system, &turns, &tools).await
+        })
+    }
 }
 
 /// For a run created before pins existed: pin it to the connection as it is now when that is

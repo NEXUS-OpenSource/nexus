@@ -283,6 +283,8 @@ CREATE INDEX idx_lab_bench_runs_suite ON lab_bench_runs(suite_id, id);
                ALTER TABLE agent_runs DROP COLUMN endpoint_url;
                ALTER TABLE agent_runs DROP COLUMN endpoint_kind;",
     },
+    // What happened to every file in the last index build (JSON, see intel::IndexReport).
+    Migration { up: "ALTER TABLE projects ADD COLUMN index_report TEXT;", down: "ALTER TABLE projects DROP COLUMN index_report;" },
 ];
 
 impl Db {

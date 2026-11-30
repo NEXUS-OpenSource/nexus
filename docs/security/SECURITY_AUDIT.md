@@ -9,6 +9,11 @@ Scope: the current uncommitted tree. Earlier audits are in [../audit/SECURITY_AU
 | 3 | The codebase report ran Git under the shared database lock, stalling every other operation (availability). | Low | Fixed | `intel::tests::git_facts_are_collected_outside_the_report…` |
 | 4 | Agent prompts did not mark repository content as untrusted data. | Low (defence in depth; approval gates already bound the impact) | Fixed | `agents::tests::injected_repository_instructions_cannot_bypass_approval_or_change_settings` |
 
+| 5 | The project-import folder dialog ran in the webview and `add_project` accepted any path, so code running in the webview could import and then read any folder the user can read. | Low (needs prior code execution in the webview, which loads only bundled code under a strict CSP) | Fixed: `import_project` opens the dialog in Rust; release builds refuse a path from the webview | `projects::tests::release_builds_refuse_a_folder_path_from_the_webview` (runs under `cargo test --release`) |
+| 6 | Indexing dropped unreadable, binary, oversized and over-limit source files and symlinks without a trace, so maps and answers looked complete when they were not. | Low (integrity of results, not confidentiality) | Fixed: per-file outcome report stored with the index and shown in Intelligence | `intel::tests::the_index_report_accounts_for_every_file` |
+
+Command inventory: [COMMANDS.md](COMMANDS.md) (127 commands, inputs and validation per module).
+
 **Checked and found already safe:** cross-origin redirects with credentials (refused, tested); oversized response bodies (capped); malformed and non-JSON replies (clear errors without the key, now tested per provider); key rotation (takes effect on the next request; nothing cached; tested); saved isolation level when the backend is missing (refused, not downgraded).
 
 **Dependencies.** `cargo audit` (RustSec database of 2026-11-30): 0 vulnerabilities. Warnings: unmaintained `chrono` (direct; no replacement chosen), `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive` (transitive via Tauri/keyring), and unsound `glib` 0.18 (transitive via GTK on Linux). `npm audit`: 0 vulnerabilities. No upgrades were made; each would need its own compatibility review.

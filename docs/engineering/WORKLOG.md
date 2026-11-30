@@ -58,3 +58,16 @@ Baseline: the uncommitted Codex working tree on `security/ntfs-dotgit-aliases` (
 - **Docs:** `docs/platform/COMPATIBILITY.md`, `docs/ai/PROVIDERS.md`, `docs/security/THREAT_MODEL.md`, `docs/security/SECURITY_AUDIT.md`.
 - **Validation (macOS):** fmt; Clippy `-D warnings` for macOS and the Windows target; 238 Rust tests passed, 0 failed, 2 ignored; release build; 25 frontend tests; type-check; frontend build; `git diff --check`.
 - **Not verified:** nothing in this tree has run on Windows or Linux (CI needs a push); no live provider calls; no Windows confinement exists.
+
+---
+
+## Phase 2 (2026-12) — index report, import path, CI, assessments
+
+- **Index report (fixed, migration 13).** Unreadable, binary, oversized and over-limit source files, and symlinks, were dropped silently. Every file found by the walk now lands in one counted bucket; up to 20 example paths are kept for unreadable and over-limit files. The report is stored with the index, returned by `index_status`, and shown as a warning in Intelligence when sources were missed. Test: `intel::tests::the_index_report_accounts_for_every_file`.
+- **Import path (fixed).** `import_project` opens the folder dialog in Rust; release builds refuse `add_project` paths from the webview (debug keeps them for tests). Test: `projects::tests::release_builds_refuse_a_folder_path_from_the_webview`, run with `cargo test --release`.
+- **CI.** The macOS pull-request job now runs Clippy and the full Rust suite with the sandbox required, instead of five modules.
+- **Docs.** `docs/security/COMMANDS.md` lists all 127 webview commands, generated from `lib.rs`. `docs/platform/WINDOWS_SANDBOX.md` is an assessment only: AppContainer plus a Job Object is the viable design; not implemented because it cannot be verified here.
+- **Not done:** provider tool calling (design recorded in `docs/ai/PROVIDERS.md`); Windows confinement; incremental indexing and a file watcher; new stress scenarios.
+- **Validation (macOS):** fmt; Clippy `-D warnings` for macOS and the Windows target; 239 Rust tests passed, 0 failed, 2 ignored; the release-mode projects tests (7) passed; release build; 25 frontend tests; type-check; frontend build; `git diff --check`.
+- **Load fixture:** 3 release runs. Medians: analyse 687 ms, build index 782 ms (including the new report), store 30.5 ms.
+- **Not run:** Windows and Linux CI for these changes; no push was allowed.

@@ -11,6 +11,7 @@ use super::{
 use crate::ai::ModelClient;
 use crate::error::AppError;
 use crate::projects::project_root;
+use crate::toolcall::{ToolResult, Turn};
 use crate::{activity, intel, jobs, tasks, AppState};
 use rusqlite::params;
 use serde::de::DeserializeOwned;
@@ -24,6 +25,12 @@ use tokio::sync::{mpsc, watch};
 
 /// Runs executing at once. Others wait in the queue.
 const MODEL_ATTEMPTS: u32 = 3;
+
+/// Limits on the Research agent's tool use, so a model cannot keep a step busy forever.
+pub(crate) const TOOL_ROUNDS: usize = 6;
+pub(crate) const TOOL_CALLS: usize = 16;
+const TOOL_OUTPUT_BUDGET: usize = 64_000;
+const TOOL_TIME_BUDGET: Duration = Duration::from_secs(600);
 const CONTEXT_FILE_BYTES: usize = 60_000;
 const MAX_AI_COMMANDS: usize = 3;
 
@@ -489,13 +496,124 @@ impl<R: Runtime> Driver<R> {
             excerpts.push_str(&format!("[{n}] {path} (lines 1-{lines})\n{text}\n\n"));
             listed.push(json!({"n": n, "path": path, "start_line": 1, "end_line": lines, "reason": "project documentation"}));
         }
-        let summary = if listed.is_empty() {
-            "No source passages matched the task description, so there is no evidence from the existing code.".to_string()
-        } else {
-            let (system, user) = roles::research_prompt(outcome, &truncate(&excerpts, 24_000));
-            self.ask::<ResearchReply>(client, step, Role::Research, system, user).await?.summary
+        let root = project_root(&state, project_id)?;
+        let with_tools = self.research_with_tools(client, step, project_id, &root, outcome, &truncate(&excerpts, 24_000)).await?;
+        let summary = match with_tools {
+            Some(summary) => summary,
+            None if listed.is_empty() => {
+                "No source passages matched the task description, so there is no evidence from the existing code.".to_string()
+            }
+            None => {
+                let (system, user) = roles::research_prompt(outcome, &truncate(&excerpts, 24_000));
+                self.ask::<ResearchReply>(client, step, Role::Research, system, user).await?.summary
+            }
         };
         self.update(step, "completed", Some(&json!({"summary": summary, "sources": listed}).to_string()), None)
+    }
+
+    /// Research with read-only tools when the connection supports tool calling. Returns None to
+    /// fall back to the plain JSON exchange: the client has no tool calling, the provider rejected
+    /// the tool request, or the model never produced a usable answer. A changed connection and a
+    /// cancel are final, exactly as for plain requests.
+    async fn research_with_tools(
+        &mut self,
+        client: &Arc<dyn ModelClient>,
+        step: &Step,
+        project_id: &str,
+        root: &Path,
+        outcome: &str,
+        excerpts: &str,
+    ) -> Flow<Option<String>> {
+        let app = self.app.clone();
+        let state = app.state::<AppState>();
+        let specs = super::tools::specs();
+        let (system, user) = roles::research_tools_prompt(outcome, excerpts, TOOL_CALLS);
+        let mut turns = vec![Turn::User(user)];
+        let (started, mut calls_used, mut output_used) = (std::time::Instant::now(), 0usize, 0usize);
+        let mut seen = std::collections::HashSet::new();
+        let role = Role::Research.id();
+        for round in 0..=TOOL_ROUNDS {
+            let last = round == TOOL_ROUNDS
+                || calls_used >= TOOL_CALLS
+                || output_used >= TOOL_OUTPUT_BUDGET
+                || started.elapsed() >= TOOL_TIME_BUDGET;
+            if last && round > 0 {
+                turns.push(Turn::User("The tool budget for this step is used up. Reply now with the JSON object only.".into()));
+            }
+            if let Err(e) = client.verify(&state) {
+                self.log(Some(step), role, "error", &e.to_string());
+                return Err(Stop::Failed(e.to_string()));
+            }
+            let reply = tokio::select! {
+                _ = self.cancel.changed() => return Err(Stop::Cancelled),
+                r = client.complete_tools(&state, system.clone(), turns.clone(), specs.clone()) => r,
+            };
+            let reply = match reply {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.log(Some(step), role, "info", &format!("Tool calling unavailable ({e}); continuing without tools"));
+                    return Ok(None);
+                }
+            };
+            if reply.calls.is_empty() {
+                return Ok(match roles::parse_reply::<ResearchReply>(&reply.text) {
+                    Ok(r) => Some(r.summary),
+                    Err(e) => {
+                        self.log(
+                            Some(step),
+                            role,
+                            "info",
+                            &format!("The answer after tool use was not usable ({e}); asking again without tools"),
+                        );
+                        None
+                    }
+                });
+            }
+            if last {
+                self.log(Some(step), role, "info", "The model kept requesting tools after the budget was used; asking again without tools");
+                return Ok(None);
+            }
+            let mut results = vec![];
+            for call in reply.calls.iter() {
+                calls_used += 1;
+                let key = format!("{}:{:?}", call.name, call.args);
+                let result = if calls_used > TOOL_CALLS {
+                    ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "Error: tool call budget exhausted".into(),
+                        is_error: true,
+                    }
+                } else if !seen.insert(key) {
+                    ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "Already answered earlier in this conversation.".into(),
+                        is_error: false,
+                    }
+                } else {
+                    let state = app.state::<AppState>();
+                    super::tools::run(&state, project_id, root, call)
+                };
+                output_used += result.content.len();
+                self.log(
+                    Some(step),
+                    role,
+                    if result.is_error { "error" } else { "tool" },
+                    &format!(
+                        "{} → {} bytes{}",
+                        super::tools::describe(call),
+                        result.content.len(),
+                        if result.is_error { " (refused)" } else { "" }
+                    ),
+                );
+                results.push(result);
+            }
+            turns.push(Turn::Assistant { text: reply.text, calls: reply.calls });
+            turns.push(Turn::Results(results));
+        }
+        Ok(None)
     }
 
     async fn plan(&mut self, client: &Arc<dyn ModelClient>, step: &Step, project_id: &str, outcome: &str) -> Flow<()> {

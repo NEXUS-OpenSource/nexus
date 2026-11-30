@@ -7,7 +7,7 @@ import { FilePreview } from "../components/FilePreview";
 import { GraphView } from "../components/GraphView";
 import { ModelChoiceControls, ModelChoiceNotice, useModelChoice } from "../components/ModelChoice";
 import { Badge, Button, Card, Empty, ErrorBanner, Input, Select, Spinner, Tabs, ViewHeader } from "../components/ui";
-import { api, INDEX_PROGRESS, type Answer, type Provider, type Reference, type Source, type SymbolHit } from "../lib/api";
+import { api, INDEX_PROGRESS, type Answer, type IndexReport, type Provider, type Reference, type Source, type SymbolHit } from "../lib/api";
 import { mermaidFromGraph } from "../lib/share";
 import { errorText, formatNumber, timeAgo, useAsync } from "../lib/util";
 
@@ -405,6 +405,26 @@ function DocsTab({ projectId, name, providers }: { projectId: string; name: stri
 
 // ------------------------------------------------------------------ Screen
 
+/** Source files the last build could not index, so the map and answers are known to be partial. */
+function IndexGaps({ report: r }: { report: IndexReport }) {
+  const missed = r.unreadable + r.over_limit + r.too_large + r.binary;
+  if (missed === 0) return null;
+  const parts = [
+    r.unreadable && `${formatNumber(r.unreadable)} could not be read`,
+    r.over_limit && `${formatNumber(r.over_limit)} over the ${formatNumber(r.indexed + r.too_large + r.binary + r.unreadable)}-file limit`,
+    r.too_large && `${formatNumber(r.too_large)} too large`,
+    r.binary && `${formatNumber(r.binary)} look binary`,
+  ].filter(Boolean);
+  const examples = [...r.unreadable_paths, ...r.over_limit_paths].slice(0, 8);
+  return (
+    <div data-testid="index-gaps" className="mx-3 mb-2 rounded-md border border-warn/30 bg-warn/5 px-3 py-2 text-xs text-dim">
+      <span className="text-warn">The index is incomplete: {formatNumber(missed)} of {formatNumber(r.indexed + missed)} source files were not indexed</span>
+      {" "}({parts.join(", ")}). Maps, search and answers do not include them.
+      {examples.length > 0 && <div className="mt-1 font-mono text-faint">{examples.join(" · ")}</div>}
+    </div>
+  );
+}
+
 export default function IntelligenceView({ ws }: { ws: Workspace }) {
   const project = ws.project;
   const id = project?.id ?? null;
@@ -465,6 +485,7 @@ export default function IntelligenceView({ ws }: { ws: Workspace }) {
         tabs={[{ id: "map", label: "Map" }, { id: "symbols", label: "Symbols" }, { id: "ask", label: "Ask" }, { id: "docs", label: "Docs" }]}
       />
       <div className="empty:hidden p-3"><ErrorBanner message={error ?? status.error} /></div>
+      {ready && s.report && <IndexGaps report={s.report} />}
       {!project.exists ? (
         <Empty title="Folder not found">This project's folder was moved or deleted.</Empty>
       ) : !ready ? (

@@ -92,15 +92,33 @@ impl ProjectFiles {
     }
 
     pub fn text(&self, relative: &Path, limit: u64) -> Option<String> {
-        let file = self.open(relative).ok()?;
-        if file.metadata().ok()?.len() > limit {
-            return None;
+        self.read_text(relative, limit).ok()
+    }
+
+    /// The file as text, or why it is not text NEXUS can use.
+    pub fn read_text(&self, relative: &Path, limit: u64) -> Result<String, Skip> {
+        let file = self.open(relative).map_err(Skip::Unreadable)?;
+        if file.metadata().map_err(Skip::Unreadable)?.len() > limit {
+            return Err(Skip::TooLarge);
         }
         let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > limit || bytes.iter().take(8000).any(|b| *b == 0) {
-            return None;
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(Skip::Unreadable)?;
+        if bytes.len() as u64 > limit {
+            return Err(Skip::TooLarge);
         }
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        if bytes.iter().take(8000).any(|b| *b == 0) {
+            return Err(Skip::Binary);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
+
+/// Why a file was not read as text.
+#[derive(Debug)]
+pub enum Skip {
+    TooLarge,
+    Binary,
+    Unreadable(io::Error),
+}
+
+impl ProjectFiles {}

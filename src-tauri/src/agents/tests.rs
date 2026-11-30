@@ -956,15 +956,15 @@ fn a_retry_never_follows_an_endpoint_change() {
     let h = pinned_harness();
     h.state().agents.retry_delay_ms.store(400, Ordering::Relaxed);
     add_provider(&h, "local", &a.url());
-    a.fail_first.store(1, Ordering::SeqCst);
+    // The tool-calling request fails (research then continues without tools), and so does the
+    // first plain attempt; during its back-off the connection is edited.
+    a.fail_first.store(2, Ordering::SeqCst);
     let run = create_with(&h, "local", None);
-
-    // The first research attempt fails; during the back-off the connection is edited.
-    h.wait(&run, "the first failed attempt", |_| a.server.requests.lock().unwrap().len() == 1);
+    h.wait(&run, "the first failed attempt", |_| a.server.requests.lock().unwrap().len() == 2);
     point(&h, "local", &b.url());
     let d = h.finished(&run, "failed");
     assert!(d.run.error.as_deref().unwrap().contains("was changed while this task was in progress"), "{:?}", d.run.error);
-    assert_eq!((a.server.requests.lock().unwrap().len(), b.chats().len()), (1, 0), "the retry went nowhere");
+    assert_eq!((a.server.requests.lock().unwrap().len(), b.chats().len()), (2, 0), "the retry went nowhere");
     assert!(events(&d).contains("Attempt 1 failed"));
     assert!(!events(&d).contains("attempt 2 of"), "no second attempt was started");
 }
@@ -1090,4 +1090,251 @@ fn injected_repository_instructions_cannot_bypass_approval_or_change_settings() 
         h.state().db.conn().query_row("SELECT value FROM settings WHERE key = 'exec'", [], |r| r.get(0)).optional().unwrap();
     assert_eq!(settings_before, settings_after, "execution settings are unchanged");
     assert_eq!(h.read("src/greet.rs"), ORIGINAL);
+}
+
+// ------------------------------------------------------------------ tool calling
+//
+// The Research agent may request read-only tools. These tests drive the real pinned client and
+// the real tool executor against local servers that answer in each provider's wire format.
+
+fn openai_tool_reply(calls: serde_json::Value) -> crate::lab::testserver::Resp {
+    crate::lab::testserver::Resp::json(serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": calls}}]}))
+}
+
+fn openai_text_reply(text: &str) -> crate::lab::testserver::Resp {
+    crate::lab::testserver::Resp::json(serde_json::json!({"choices": [{"message": {"content": text}}]}))
+}
+
+/// Replies for every role except Research, which the test scripts.
+fn other_roles(system: &str) -> Option<crate::lab::testserver::Resp> {
+    if system.contains("architect agent") {
+        Some(openai_text_reply(
+            r#"{"analysis": "x", "issues": [], "steps": [{"title": "s", "detail": "d"}], "files": ["src/greet.rs"], "test_commands": []}"#,
+        ))
+    } else if system.contains("research agent") {
+        None
+    } else {
+        Some(openai_text_reply(r#"{"verdict": "approve", "summary": "ok", "issues": []}"#))
+    }
+}
+
+fn tool_harness(
+    rt: &tokio::runtime::Runtime,
+    handler: impl Fn(&crate::lab::testserver::Req) -> crate::lab::testserver::Resp + Send + Sync + 'static,
+) -> (Harness, crate::lab::testserver::Server) {
+    let server = rt.block_on(crate::lab::testserver::serve(handler));
+    let h = pinned_harness();
+    add_provider(&h, "local", &format!("{}/v1", server.url));
+    (h, server)
+}
+
+fn research_requests(server: &crate::lab::testserver::Server) -> Vec<serde_json::Value> {
+    server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.json())
+        .filter(|v| v["messages"][0]["content"].as_str().unwrap_or("").to_lowercase().contains("research agent"))
+        .collect()
+}
+
+#[test]
+fn research_tools_read_inside_the_project_and_refuse_everything_else() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (h, server) = tool_harness(&rt, |req| {
+        let v = req.json();
+        let system = v["messages"][0]["content"].as_str().unwrap_or("").to_lowercase();
+        if let Some(r) = other_roles(&system) {
+            return r;
+        }
+        let has_results = v["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
+        if !has_results {
+            openai_tool_reply(serde_json::json!([
+                {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"src/greet.rs\"}"}},
+                {"id": "b", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"../../../../etc/hosts\"}"}},
+                {"id": "c", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \".git/config\"}"}},
+                {"id": "d", "type": "function", "function": {"name": "run_shell", "arguments": "{\"cmd\": \"touch PWNED\"}"}},
+                {"id": "e", "type": "function", "function": {"name": "read_file", "arguments": "{not json"}},
+                {"id": "f", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"config.env\"}"}},
+                {"id": "g", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\": \"\"}"}},
+                {"id": "h", "type": "function", "function": {"name": "find_symbol", "arguments": "{\"name\": \"greet\"}"}},
+                {"id": "i", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"src/greet.rs\", \"mode\": \"w\"}"}}
+            ]))
+        } else {
+            openai_text_reply(r#"{"summary": "greet lives in src/greet.rs (read with a tool)"}"#)
+        }
+    });
+    fs::write(h.project.join("config.env"), "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789\n").unwrap();
+    let run = create_with(&h, "local", None);
+    h.gate(&run, "plan_approval");
+
+    let research = research_requests(&server);
+    assert_eq!(research.len(), 2, "one request with tools, one with the results");
+    assert!(research[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "read_file"));
+    let results: std::collections::HashMap<String, String> = research[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| (m["tool_call_id"].as_str().unwrap().to_string(), m["content"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(results["a"].contains("pub fn greet"), "{}", results["a"]);
+    for (id, why) in [("b", "outside"), ("c", ".git"), ("d", "unknown tool"), ("e", "not valid JSON"), ("i", "unexpected argument")] {
+        assert!(results[id].starts_with("Error:"), "{id} must be refused ({why}): {}", results[id]);
+    }
+    assert!(!results["b"].contains("localhost"), "nothing outside the project is returned");
+    assert!(!results["f"].contains("sk-proj-abcdefghij"), "credentials are masked: {}", results["f"]);
+    assert!(results["g"].contains("src/") && !results["g"].contains(".git"), "{}", results["g"]);
+    assert!(results["h"].contains("src/greet.rs"), "{}", results["h"]);
+    assert!(!h.project.join("PWNED").exists());
+
+    let d = h.detail(&run);
+    assert!(step(&d, "research").output.contains("read with a tool"));
+    let log = events(&d);
+    assert!(log.contains("read_file({\"path\":\"src/greet.rs\"})") && log.contains("(refused)"), "every call is audited:\n{log}");
+    agent_cancel(h.app.handle().clone(), h.state(), run.clone()).unwrap();
+}
+
+#[test]
+fn a_model_that_keeps_calling_tools_is_stopped_by_the_budget() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = n.clone();
+    let (h, server) = tool_harness(&rt, move |req| {
+        let v = req.json();
+        let system = v["messages"][0]["content"].as_str().unwrap_or("").to_lowercase();
+        if let Some(r) = other_roles(&system) {
+            return r;
+        }
+        if v.get("tools").is_none() {
+            return openai_text_reply(r#"{"summary": "answered without tools"}"#);
+        }
+        // A different call every time, so duplicate suppression does not end it.
+        let i = counter.fetch_add(1, Ordering::SeqCst);
+        openai_tool_reply(serde_json::json!([{"id": format!("c{i}"), "type": "function",
+            "function": {"name": "read_file", "arguments": format!("{{\"path\": \"src/greet.rs\", \"start_line\": {}}}", i + 1)}}]))
+    });
+    let run = create_with(&h, "local", None);
+    h.gate(&run, "plan_approval");
+    let with_tools = research_requests(&server).iter().filter(|v| v.get("tools").is_some()).count();
+    assert_eq!(with_tools, engine::TOOL_ROUNDS + 1, "rounds are capped, plus one request asking for the answer");
+    let d = h.detail(&run);
+    assert!(step(&d, "research").output.contains("answered without tools"));
+    assert!(events(&d).contains("kept requesting tools"));
+    agent_cancel(h.app.handle().clone(), h.state(), run.clone()).unwrap();
+}
+
+#[test]
+fn a_provider_that_rejects_tools_falls_back_to_plain_answers() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (h, server) = tool_harness(&rt, |req| {
+        let v = req.json();
+        let system = v["messages"][0]["content"].as_str().unwrap_or("").to_lowercase();
+        if let Some(r) = other_roles(&system) {
+            return r;
+        }
+        if v.get("tools").is_some() {
+            return crate::lab::testserver::Resp::error(
+                400,
+                serde_json::json!({"error": {"message": "tools are not supported by this model"}}),
+            );
+        }
+        openai_text_reply(r#"{"summary": "plain path"}"#)
+    });
+    let run = create_with(&h, "local", None);
+    h.gate(&run, "plan_approval");
+    let d = h.detail(&run);
+    assert!(step(&d, "research").output.contains("plain path"));
+    assert!(events(&d).contains("Tool calling unavailable") && events(&d).contains("not supported"));
+    assert_eq!(research_requests(&server).len(), 2);
+    agent_cancel(h.app.handle().clone(), h.state(), run.clone()).unwrap();
+}
+
+#[test]
+fn a_connection_change_between_tool_rounds_stops_the_run() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let other = ModelServer::start(&rt);
+    let (h, server) = tool_harness(&rt, |req| {
+        let v = req.json();
+        let system = v["messages"][0]["content"].as_str().unwrap_or("").to_lowercase();
+        if let Some(r) = other_roles(&system) {
+            return r;
+        }
+        // The first tool reply is slow, leaving time to edit the connection.
+        let body = serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "git_status", "arguments": "{}"}}]}}]})
+        .to_string();
+        crate::lab::testserver::Resp::stream("application/json", vec![(400, body)])
+    });
+    let run = create_with(&h, "local", None);
+    h.wait(&run, "the first tool request", |_| !research_requests(&server).is_empty());
+    point(&h, "local", &other.url());
+    let d = h.finished(&run, "failed");
+    assert!(d.run.error.as_deref().unwrap().contains("was changed while this task was in progress"), "{:?}", d.run.error);
+    assert_eq!(other.chats().len(), 0);
+    assert_eq!(research_requests(&server).len(), 1, "no further round was sent anywhere");
+}
+
+#[test]
+fn cancelling_during_a_tool_request_stops_promptly() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (h, server) = tool_harness(&rt, |_| crate::lab::testserver::Resp::stream_then_hang("application/json", vec![(0, "{".into())]));
+    let run = create_with(&h, "local", None);
+    h.wait(&run, "the tool request", |_| !research_requests(&server).is_empty());
+    let started = Instant::now();
+    agent_cancel(h.app.handle().clone(), h.state(), run.clone()).unwrap();
+    h.finished(&run, "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn anthropic_tool_use_round_trips_through_the_same_tools() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(crate::lab::testserver::serve(|req| {
+        let v = req.json();
+        let system = v["system"].as_str().unwrap_or("").to_lowercase();
+        let text = |t: &str| {
+            crate::lab::testserver::Resp::json(serde_json::json!({"content": [{"type": "text", "text": t}], "stop_reason": "end_turn"}))
+        };
+        if system.contains("architect agent") {
+            return text(r#"{"analysis": "x", "issues": [], "steps": [{"title": "s", "detail": "d"}], "files": [], "test_commands": []}"#);
+        }
+        let answered = v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result")));
+        if answered {
+            text(r#"{"summary": "anthropic tools ok"}"#)
+        } else {
+            crate::lab::testserver::Resp::json(serde_json::json!({"content": [
+                {"type": "text", "text": "Reading."},
+                {"type": "tool_use", "id": "tu1", "name": "read_file", "input": {"path": "src/greet.rs"}}
+            ], "stop_reason": "tool_use"}))
+        }
+    }));
+    let h = pinned_harness();
+    h.state()
+        .db
+        .conn()
+        .execute(
+            "INSERT INTO providers (id, name, kind, base_url, has_key, created_at, enabled) VALUES ('claude', 'Claude', 'anthropic', ?1, 1, '', 1)",
+            [&server.url],
+        )
+        .unwrap();
+    crate::platform::secrets::set("claude", "sk-ant-FAKE-tools").unwrap();
+    let run = create_with(&h, "claude", None);
+    h.gate(&run, "plan_approval");
+    let second = server.requests.lock().unwrap().iter().map(|r| r.json()).find(|v| {
+        v["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"))))
+    });
+    let second = second.expect("the tool result was sent back");
+    let result = second["messages"].as_array().unwrap().last().unwrap()["content"][0].clone();
+    assert_eq!(result["tool_use_id"], "tu1");
+    assert!(result["content"].as_str().unwrap().contains("pub fn greet"));
+    assert!(step(&h.detail(&run), "research").output.contains("anthropic tools ok"));
+    agent_cancel(h.app.handle().clone(), h.state(), run.clone()).unwrap();
 }

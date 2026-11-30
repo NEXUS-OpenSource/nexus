@@ -76,7 +76,12 @@ export interface Stats {
   providers: number; input_tokens: number; output_tokens: number;
 }
 
-export interface IndexStatus { indexed_at: string | null; files: number; symbols: number; imports: number }
+/** What happened to every file in the last index build; counts add up to `discovered`. */
+export interface IndexReport {
+  discovered: number; indexed: number; unsupported: number; too_large: number; binary: number; unreadable: number;
+  over_limit: number; symlinks: number; unreadable_paths: string[]; over_limit_paths: string[];
+}
+export interface IndexStatus { indexed_at: string | null; files: number; symbols: number; imports: number; report: IndexReport | null }
 export interface SymbolHit { project_id: string; project_name: string; path: string; name: string; kind: string; line: number; signature: string }
 export interface Reference { path: string; line: number; text: string; is_definition: boolean }
 export interface GraphNode { id: string; label: string; kind: "module" | "file" | "external"; files: number; lines: number; fan_in: number; fan_out: number; in_cycle: boolean }
@@ -269,7 +274,10 @@ export const api = {
   termShells: () => invoke<string[]>("term_shells"),
 
   listProjects: () => invoke<Project[]>("list_projects"),
+  /** Debug builds only (tests); release builds import through `importProject`'s dialog. */
   addProject: (path: string) => invoke<Project>("add_project", { path }),
+  /** Opens the folder dialog in the core and imports the choice; null if cancelled. */
+  importProject: () => invoke<Project | null>("import_project"),
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   analyzeProject: (id: string) => invoke<Project>("analyze_project", { id }),
   listDir: (projectId: string, path: string) => invoke<DirEntry[]>("list_dir", { projectId, path }),

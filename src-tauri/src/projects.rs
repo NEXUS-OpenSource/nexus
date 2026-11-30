@@ -589,9 +589,31 @@ pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>> {
     all_projects(&state.db.conn())
 }
 
+/// Import a project from a folder the user picks in a native dialog. The dialog is opened here,
+/// in the core, so code in the webview cannot import (and then read) a folder of its choosing.
+#[tauri::command]
+pub async fn import_project<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, AppState>) -> Result<Option<Project>> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().set_title("Import a project folder").blocking_pick_folder())
+            .await
+            .map_err(|e| AppError::Msg(format!("Could not open the folder dialog: {e}")))?;
+    let Some(folder) = picked else { return Ok(None) };
+    let path = folder.into_path().map_err(|e| AppError::Msg(format!("Unsupported folder: {e}")))?;
+    add_project_at(&state, path).await.map(Some)
+}
+
+/// Import a folder named by the caller. Release builds refuse it: there the folder must come from
+/// [`import_project`]'s dialog. Debug builds keep it for tests and the UI test bridge.
 #[tauri::command]
 pub async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project> {
-    let dir = PathBuf::from(&path);
+    if !cfg!(debug_assertions) {
+        return Err("Choose the folder in the import dialog.".into());
+    }
+    add_project_at(&state, PathBuf::from(&path)).await
+}
+
+pub(crate) async fn add_project_at(state: &AppState, dir: PathBuf) -> Result<Project> {
     if !dir.is_dir() {
         return Err("That path is not a folder".into());
     }
@@ -609,7 +631,7 @@ pub async fn add_project(state: State<'_, AppState>, path: String) -> Result<Pro
         conn.execute("INSERT INTO projects (id, name, path, added_at) VALUES (?1, ?2, ?3, ?4)", params![id, name, path_str, db::now()])?;
         activity::log(&conn, "project", &format!("Imported project {name}"), Some(&id));
     }
-    analyze_project(state, id).await
+    analyze_project_at(state, id).await
 }
 
 #[tauri::command]
@@ -648,7 +670,11 @@ pub(crate) fn remove(state: &AppState, id: &str) -> Result<()> {
 
 #[tauri::command]
 pub async fn analyze_project(state: State<'_, AppState>, id: String) -> Result<Project> {
-    let root = project_root(&state, &id)?;
+    analyze_project_at(&state, id).await
+}
+
+async fn analyze_project_at(state: &AppState, id: String) -> Result<Project> {
+    let root = project_root(state, &id)?;
     let analysis =
         tauri::async_runtime::spawn_blocking(move || analyze(&root)).await.map_err(|e| AppError::Msg(format!("Analysis failed: {e}")))?;
     let conn = state.db.conn();
@@ -870,5 +896,22 @@ pub mod tests {
         let err = preview_file(fs::File::open(dir.join("image.bin")).unwrap()).unwrap_err().to_string();
         assert!(err.contains("binary file"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In release builds a folder path sent by the webview is refused; only the dialog opened in
+    /// the core can import. (Debug builds accept it for tests and the UI test bridge.)
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_builds_refuse_a_folder_path_from_the_webview() {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        tauri::Manager::manage(&app, AppState::for_tests());
+        let state = tauri::Manager::state::<AppState>(&app);
+        let home = std::env::temp_dir();
+        let Err(err) = tauri::async_runtime::block_on(add_project(state.clone(), home.to_string_lossy().into_owned())) else {
+            panic!("a webview-supplied folder was imported")
+        };
+        assert!(err.to_string().contains("import dialog"), "{err}");
+        let n: i64 = state.db.conn().query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "nothing was imported");
     }
 }

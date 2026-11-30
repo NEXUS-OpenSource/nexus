@@ -10,14 +10,14 @@ pub mod report;
 pub mod resolve;
 
 use crate::error::{AppError, Result};
-use crate::platform::project_files::ProjectFiles;
+use crate::platform::project_files::{ProjectFiles, Skip};
 use crate::projects::{project_root, rel, walker, MAX_TEXT_BYTES};
 use crate::{activity, ai, db, AppState};
 use extract::{lang_of, Symbol};
 use regex::Regex;
 use resolve::{Resolver, Target};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Runtime, State};
@@ -34,30 +34,100 @@ pub struct IndexData {
     pub symbols: Vec<(String, Symbol)>,
     /// (from, target, external, line)
     pub imports: Vec<(String, String, bool, u32)>,
+    pub report: IndexReport,
 }
 
+/// What happened to every file the walk found. `indexed` plus every skipped count equals
+/// `discovered` (files and symlinks). Files excluded by .gitignore or the generated-folder list
+/// are never discovered and are not counted.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct IndexReport {
+    pub discovered: u64,
+    pub indexed: u64,
+    /// No extractor for the language (images, config, docs).
+    pub unsupported: u64,
+    /// Larger than the per-file text limit.
+    pub too_large: u64,
+    /// Looks binary although its name suggests source.
+    pub binary: u64,
+    /// Could not be opened or read (permissions, removed during the scan, unsafe path).
+    pub unreadable: u64,
+    /// Supported source beyond the per-project file limit.
+    pub over_limit: u64,
+    /// Symbolic links, which are never followed.
+    pub symlinks: u64,
+    /// Up to 20 project-relative paths for each of unreadable / over_limit, so the user can act.
+    pub unreadable_paths: Vec<String>,
+    pub over_limit_paths: Vec<String>,
+}
+
+impl IndexReport {
+    /// Files that are source code NEXUS should have indexed but did not.
+    pub fn missed(&self) -> u64 {
+        self.unreadable + self.over_limit + self.too_large + self.binary
+    }
+}
+
+const REPORT_EXAMPLES: usize = 20;
+
 /// Walk a project and extract symbols and resolved imports from every supported source file.
-pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> Result<IndexData> {
+pub fn build_index(root: &Path, progress: impl FnMut(usize, usize)) -> Result<IndexData> {
+    build_index_limited(root, MAX_INDEX_FILES, progress)
+}
+
+fn build_index_limited(root: &Path, max_files: usize, mut progress: impl FnMut(usize, usize)) -> Result<IndexData> {
     let reader = ProjectFiles::new(root)?;
     let mut all = BTreeSet::new();
+    let mut report = IndexReport::default();
     for entry in walker(root) {
         let entry = entry.map_err(|e| AppError::Msg(format!("Could not finish discovering project files: {e}")))?;
-        if entry.file_type().is_some_and(|t| t.is_file()) {
-            all.insert(rel(root, entry.path()));
+        match entry.file_type() {
+            Some(t) if t.is_file() => {
+                all.insert(rel(root, entry.path()));
+            }
+            Some(t) if t.is_symlink() => report.symlinks += 1,
+            _ => {}
         }
     }
+    report.discovered = all.len() as u64 + report.symlinks;
     let go_module = reader
         .text(Path::new("go.mod"), MAX_TEXT_BYTES)
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().to_string())));
     let resolver = Resolver { files: &all, go_module };
-    let sources: Vec<&String> = all.iter().filter(|p| lang_of(p).is_some()).take(MAX_INDEX_FILES).collect();
-    let mut data = IndexData { files: vec![], symbols: vec![], imports: vec![] };
+    let supported: Vec<&String> = all.iter().filter(|p| lang_of(p).is_some()).collect();
+    report.unsupported = (all.len() - supported.len()) as u64;
+    let sources = &supported[..supported.len().min(max_files)];
+    for skipped in &supported[sources.len()..] {
+        report.over_limit += 1;
+        if report.over_limit_paths.len() < REPORT_EXAMPLES {
+            report.over_limit_paths.push((*skipped).clone());
+        }
+    }
+    let mut data = IndexData { files: vec![], symbols: vec![], imports: vec![], report: IndexReport::default() };
     for (i, path) in sources.iter().enumerate() {
         if i % 50 == 0 {
             progress(i, sources.len());
         }
         let (lang, lang_name) = lang_of(path).unwrap();
-        let Some(text) = reader.text(Path::new(path.as_str()), MAX_TEXT_BYTES) else { continue };
+        let text = match reader.read_text(Path::new(path.as_str()), MAX_TEXT_BYTES) {
+            Ok(text) => text,
+            Err(Skip::TooLarge) => {
+                report.too_large += 1;
+                continue;
+            }
+            Err(Skip::Binary) => {
+                report.binary += 1;
+                continue;
+            }
+            Err(Skip::Unreadable(e)) => {
+                report.unreadable += 1;
+                if report.unreadable_paths.len() < REPORT_EXAMPLES {
+                    report.unreadable_paths.push(format!("{path} ({})", e.kind()));
+                }
+                continue;
+            }
+        };
         data.files.push(((*path).clone(), lang_name, text.lines().count() as u64));
         let (symbols, imports) = extract::extract(lang, &text);
         data.symbols.extend(symbols.into_iter().map(|s| ((*path).clone(), s)));
@@ -74,12 +144,15 @@ pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> Resul
         }
     }
     progress(sources.len(), sources.len());
+    report.indexed = data.files.len() as u64;
+    data.report = report;
     Ok(data)
 }
 
 /// Replace a project's index atomically.
 pub fn store_index(conn: &mut Connection, project_id: &str, data: &IndexData) -> Result<()> {
     let tx = conn.transaction()?;
+    tx.execute("UPDATE projects SET index_report = ?2 WHERE id = ?1", params![project_id, serde_json::to_string(&data.report)?])?;
     for table in ["intel_files", "intel_symbols", "intel_imports"] {
         tx.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [project_id])?;
     }
@@ -109,6 +182,8 @@ pub struct IndexStatus {
     files: i64,
     symbols: i64,
     imports: i64,
+    /// None for indexes built before reports existed.
+    report: Option<IndexReport>,
 }
 
 pub fn status(conn: &Connection, project_id: &str) -> Result<IndexStatus> {
@@ -120,6 +195,11 @@ pub fn status(conn: &Connection, project_id: &str) -> Result<IndexStatus> {
         files: count("intel_files")?,
         symbols: count("intel_symbols")?,
         imports: count("intel_imports")?,
+        report: conn
+            .query_row("SELECT index_report FROM projects WHERE id = ?1", [project_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok()),
     })
 }
 
@@ -127,11 +207,11 @@ pub fn status(conn: &Connection, project_id: &str) -> Result<IndexStatus> {
 pub struct SymbolHit {
     project_id: String,
     project_name: String,
-    path: String,
-    name: String,
-    kind: String,
-    line: u32,
-    signature: String,
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) line: u32,
+    pub(crate) signature: String,
 }
 
 /// Name search ranked exact match first, then prefix, then substring; shorter names first.
@@ -160,7 +240,7 @@ pub fn symbols_query(conn: &Connection, project_id: Option<&str>, query: &str, k
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn indexed_paths(conn: &Connection, project_id: &str) -> Result<Vec<(String, u64)>> {
+pub(crate) fn indexed_paths(conn: &Connection, project_id: &str) -> Result<Vec<(String, u64)>> {
     let mut stmt = conn.prepare("SELECT path, lines FROM intel_files WHERE project_id = ?1 ORDER BY path")?;
     let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -538,7 +618,16 @@ pub async fn rebuild_index<R: Runtime>(app: AppHandle<R>, state: State<'_, AppSt
     activity::log(
         &conn,
         "index",
-        &format!("Indexed {} files, {} symbols, {} imports", data.files.len(), data.symbols.len(), data.imports.len()),
+        &format!(
+            "Indexed {} files, {} symbols, {} imports{}",
+            data.files.len(),
+            data.symbols.len(),
+            data.imports.len(),
+            match data.report.missed() {
+                0 => String::new(),
+                n => format!("; {n} source files could not be indexed"),
+            }
+        ),
         Some(&project_id),
     );
     status(&conn, &project_id)
@@ -958,5 +1047,75 @@ mod tests {
         assert_eq!(sources[0].path, "src/lib/greeter.ts");
         assert!(sources.iter().any(|s| s.path == "src/lib/format.ts"));
         assert!(sources.iter().all(|s| !s.path.contains("node_modules")));
+    }
+
+    /// Every discovered file ends up in exactly one bucket, and source files NEXUS could not
+    /// read are counted and named instead of silently disappearing.
+    #[test]
+    fn the_index_report_accounts_for_every_file() {
+        let dir = std::env::temp_dir().join(format!("nexus-report-{}", db::new_id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("src/m{i}.ts")), format!("export function f{i}() {{}}\n")).unwrap();
+        }
+        std::fs::write(dir.join("README.md"), "docs\n").unwrap();
+        std::fs::write(dir.join("logo.png"), [0u8, 1, 2]).unwrap();
+        std::fs::write(dir.join("src/blob.ts"), b"\0\0binary").unwrap();
+        std::fs::write(dir.join("src/huge.ts"), "x".repeat(crate::projects::MAX_TEXT_BYTES as usize + 10)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(dir.join("src/secret.ts"), "export const a = 1;\n").unwrap();
+            std::fs::set_permissions(dir.join("src/secret.ts"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::os::unix::fs::symlink(dir.join("src/m0.ts"), dir.join("src/link.ts")).unwrap();
+        }
+        // A limit of 3 source files leaves the rest over the limit, by name.
+        let data = build_index_limited(&dir, 3, |_, _| {}).unwrap();
+        let r = &data.report;
+        let readable_as_root = cfg!(unix) && std::fs::read(dir.join("src/secret.ts")).is_ok();
+        assert_eq!(r.unsupported, 2, "README.md and logo.png");
+        assert_eq!(r.indexed, data.files.len() as u64);
+        assert_eq!(
+            r.indexed + r.unsupported + r.too_large + r.binary + r.unreadable + r.over_limit + r.symlinks,
+            r.discovered,
+            "every file is in one bucket: {r:?}"
+        );
+        // Source files in name order: blob, huge, m0, m1, m2, m3 (and secret on Unix).
+        assert_eq!((r.binary, r.too_large, r.indexed), (1, 1, 1), "{r:?}");
+        assert_eq!(
+            r.over_limit_paths,
+            if cfg!(unix) {
+                vec!["src/m1.ts", "src/m2.ts", "src/m3.ts", "src/secret.ts"]
+            } else {
+                vec!["src/m1.ts", "src/m2.ts", "src/m3.ts"]
+            }
+        );
+        if cfg!(unix) {
+            assert_eq!(r.symlinks, 1);
+        }
+
+        // With room for everything, the unreadable file is reported with its reason.
+        let full = build_index_limited(&dir, 100, |_, _| {}).unwrap().report;
+        assert_eq!(full.over_limit, 0);
+        assert_eq!(full.indexed, 4 + readable_as_root as u64);
+        if cfg!(unix) && !readable_as_root {
+            assert_eq!(full.unreadable, 1);
+            assert!(full.unreadable_paths[0].starts_with("src/secret.ts ("), "{:?}", full.unreadable_paths);
+        }
+        assert_eq!(full.missed(), full.unreadable + 2);
+
+        // The report is stored with the index and returned by the status call.
+        let db = db::Db::in_memory().unwrap();
+        db.conn().execute("INSERT INTO projects (id, name, path, added_at) VALUES ('p', 'p', ?1, '')", [dir.to_string_lossy()]).unwrap();
+        let data = build_index_limited(&dir, 100, |_, _| {}).unwrap();
+        store_index(&mut db.conn(), "p", &data).unwrap();
+        assert_eq!(status(&db.conn(), "p").unwrap().report.as_ref(), Some(&data.report));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join("src/secret.ts"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

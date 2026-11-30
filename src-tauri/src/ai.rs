@@ -666,7 +666,21 @@ pub trait ModelClient: Send + Sync {
     fn verify(&self, _state: &AppState) -> Result<()> {
         Ok(())
     }
+
+    /// One request offering tools. `Ok(None)` means this client does not do tool calling and the
+    /// caller should work without tools.
+    fn complete_tools<'a>(
+        &'a self,
+        _state: &'a AppState,
+        _system: String,
+        _turns: Vec<crate::toolcall::Turn>,
+        _tools: Vec<crate::toolcall::ToolSpec>,
+    ) -> ToolFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
 }
+
+pub type ToolFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<crate::toolcall::Reply>>> + Send + 'a>>;
 
 #[tauri::command]
 pub async fn chat(
