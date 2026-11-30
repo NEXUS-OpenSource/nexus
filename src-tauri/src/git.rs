@@ -301,7 +301,11 @@ fn diff_text(root: &Path, path: &str, staged: bool, untracked: bool) -> Result<S
         // Untracked files have no diff; show them as an all-added patch. The path comes from
         // the UI, so it must resolve inside the project like any other file read.
         let file = crate::projects::resolve_inside(root, path)?;
-        let text = crate::projects::read_text(&file).ok_or("File is binary or too large to preview")?;
+        let root = platform::paths::canonical(root)?;
+        let relative = file.strip_prefix(&root).map_err(|_| AppError::from("Path is outside the project"))?;
+        let text = platform::project_files::ProjectFiles::new(&root)?
+            .text(relative, crate::projects::MAX_TEXT_BYTES)
+            .ok_or("File is unreadable, binary or too large to preview")?;
         let body: String = text.lines().map(|l| format!("+{l}\n")).collect();
         return Ok(truncate(format!("new file: {path}\n{body}")));
     }

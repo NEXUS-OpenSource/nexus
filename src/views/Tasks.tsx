@@ -106,13 +106,14 @@ function StepRow({ step, live, taskActive, timeoutSecs, onApprove, onDelete }: {
   );
 }
 
-function Detail({ id, providers, onDeleted, onChanged }: { id: string; providers: Provider[]; onDeleted: () => void; onChanged: () => void }) {
+function Detail({ id, projects, providers, onDeleted, onChanged }: { id: string; projects: Workspace["projects"]; providers: Provider[]; onDeleted: () => void; onChanged: () => void }) {
   const [detail, setDetail] = useState<TaskDetail>();
   const [live, setLive] = useState<Record<string, string>>({});
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [title, setTitle] = useState("");
   const [command, setCommand] = useState("");
+  const [approvedEndpoint, setApprovedEndpoint] = useState<string | null>(null);
   const [providerId, setProviderId] = useState("");
 
   const load = () => api.getTask(id).then(setDetail).catch((e) => setError(errorText(e)));
@@ -179,7 +180,7 @@ function Detail({ id, providers, onDeleted, onChanged }: { id: string; providers
           )}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-1 text-xs text-dim">
-          <span>{task.project_name ?? "No project"} · {task.steps_done}/{task.step_count} steps done · updated {timeAgo(task.updated_at)} ·</span>
+          <span>{task.project_name ?? (task.removed_project ? `${task.removed_project} (removed)` : "No project")} · {task.steps_done}/{task.step_count} steps done · updated {timeAgo(task.updated_at)} ·</span>
           <label className="flex items-center gap-1">
             time limit per step
             <select
@@ -197,6 +198,17 @@ function Detail({ id, providers, onDeleted, onChanged }: { id: string; providers
             </select>
           </label>
         </div>
+        {task.removed_project && (
+          <Field label="Replacement project" hint={projects.some((p) => p.exists) ? "Select the folder where this task’s commands should run." : "Import a project to run this task’s commands again."}>
+            <Select aria-label="Replacement project" disabled={active || !!busy} value="" onChange={(e) => {
+              const next = e.target.value;
+              if (next) void act("relink", () => api.relinkTask(id, next));
+            }}>
+              <option value="">Choose a project</option>
+              {projects.filter((p) => p.exists).map((p) => <option key={p.id} value={p.id}>{p.name} — {p.path}</option>)}
+            </Select>
+          </Field>
+        )}
         {task.description && <p className="selectable mt-2 text-sm leading-relaxed whitespace-pre-wrap text-dim">{task.description}</p>}
       </header>
 
@@ -242,12 +254,16 @@ function Detail({ id, providers, onDeleted, onChanged }: { id: string; providers
               </Button>
               {providers.length > 0 ? (
                 <>
-                  <Button size="sm" busy={busy === "plan"} onClick={() => act("plan", () => api.planWithAi(id, provider.id, null))}>
+                  <Button size="sm" disabled={!provider.local && approvedEndpoint !== provider.base_url} busy={busy === "plan"} onClick={() => act("plan", () => api.planWithAi(id, provider.id, null, provider.local ? null : approvedEndpoint))}>
                     <Sparkles size={12} /> Plan with AI
                   </Button>
-                  <Select className="h-7! w-44! text-xs" value={provider.id} onChange={(e) => setProviderId(e.target.value)} aria-label="AI provider">
+                  <Select className="h-7! w-44! text-xs" value={provider.id} onChange={(e) => { setApprovedEndpoint(null); setProviderId(e.target.value); }} aria-label="AI provider">
                     {providers.map((p) => <option key={p.id} value={p.id}>{p.name}{p.default_model ? ` · ${p.default_model}` : ""}{p.local ? "" : " (remote)"}</option>)}
                   </Select>
+                  {!provider.local && <label className="flex items-center gap-2 text-xs">
+                    <input type="checkbox" checked={approvedEndpoint === provider.base_url} onChange={(e) => setApprovedEndpoint(e.target.checked ? provider.base_url : null)} />
+                    Send task details and project summary to {provider.base_url}
+                  </label>}
                 </>
               ) : (
                 <span className="text-xs text-faint">AI planning is available once you add a provider. It is optional.</span>
@@ -281,7 +297,7 @@ export default function TasksView({ ws }: { ws: Workspace }) {
               <Status kind={statusKind[t.status]} label={statusText[t.status]} showLabel={false} className="mt-[3px]" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm">{t.title}</span>
-                <span className="block truncate text-2xs text-faint">{t.steps_done} of {t.step_count} steps · {t.project_name ?? "no project"}</span>
+                <span className="block truncate text-2xs text-faint">{t.steps_done} of {t.step_count} steps · {t.project_name ?? (t.removed_project ? `${t.removed_project} (removed)` : "no project")}</span>
               </span>
             </button>
           ))}
@@ -292,7 +308,7 @@ export default function TasksView({ ws }: { ws: Workspace }) {
           <NewTask ws={ws} onCancel={() => setCreating(false)} onCreated={(t) => { setCreating(false); setSelected(t.id); void tasks.reload(); }} />
         </div>
       ) : current ? (
-        <Detail key={current} id={current} providers={(providers.data ?? []).filter((p) => p.enabled)} onChanged={() => void tasks.reload()} onDeleted={() => { setSelected(null); void tasks.reload(); }} />
+        <Detail key={current} id={current} projects={ws.projects} providers={(providers.data ?? []).filter((p) => p.enabled)} onChanged={() => void tasks.reload()} onDeleted={() => { setSelected(null); void tasks.reload(); }} />
       ) : (
         <div className="flex-1">
           <Empty icon={<ListChecks size={30} />} title="No tasks yet">

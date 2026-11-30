@@ -3,6 +3,7 @@
 //! processes. All file writes happen in an isolated workspace (`workspace`), every command and every
 //! change to the project waits for explicit approval, and every action is recorded as an event.
 
+pub(crate) mod binding;
 pub mod engine;
 pub mod roles;
 pub mod workspace;
@@ -15,7 +16,7 @@ use roles::Role;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Runtime, State};
@@ -42,6 +43,13 @@ pub struct Run {
     pub finished_at: Option<String>,
     /// Steps currently waiting for the user's decision.
     pub pending_approvals: i64,
+    /// The endpoint the run is pinned to (kind and URL; never credentials). None for runs created
+    /// before pins existed, until they first start.
+    pub endpoint_kind: Option<String>,
+    pub endpoint_url: Option<String>,
+    /// The connection now differs from the pin, or was removed: the run cannot continue until
+    /// it is rebound.
+    pub endpoint_changed: bool,
     #[serde(skip)]
     pub worktree: Option<String>,
 }
@@ -116,7 +124,9 @@ impl AgentEngine {
 
 const RUN_SELECT: &str = "SELECT r.id, r.project_id, p.name, r.title, r.outcome, r.provider_id, pr.name, r.model, r.status,
     r.error, r.created_at, r.updated_at, r.finished_at,
-    (SELECT COUNT(*) FROM agent_steps s WHERE s.run_id = r.id AND s.status = 'awaiting_approval'), r.worktree
+    (SELECT COUNT(*) FROM agent_steps s WHERE s.run_id = r.id AND s.status = 'awaiting_approval'), r.worktree,
+    r.endpoint_kind, r.endpoint_url,
+    (r.endpoint_url IS NOT NULL AND (pr.id IS NULL OR pr.kind IS NOT r.endpoint_kind OR pr.base_url IS NOT r.endpoint_url))
     FROM agent_runs r LEFT JOIN projects p ON p.id = r.project_id LEFT JOIN providers pr ON pr.id = r.provider_id";
 
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
@@ -136,6 +146,9 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         finished_at: r.get(12)?,
         pending_approvals: r.get(13)?,
         worktree: r.get(14)?,
+        endpoint_kind: r.get(15)?,
+        endpoint_url: r.get(16)?,
+        endpoint_changed: r.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -160,7 +173,8 @@ fn row_to_step(r: &rusqlite::Row<'_>) -> rusqlite::Result<Step> {
         output: r.get(8)?,
         error: r.get(9)?,
         attempts: r.get(10)?,
-        depends_on: serde_json::from_str(&deps).unwrap_or_default(),
+        depends_on: serde_json::from_str(&deps)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e)))?,
         started_at: r.get(12)?,
         finished_at: r.get(13)?,
     })
@@ -235,20 +249,42 @@ fn load_events(conn: &Connection, run_id: &str) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-pub(crate) fn workspace_dir(state: &AppState, run_id: &str) -> PathBuf {
-    state.data_dir.join("workspaces").join(run_id)
+pub(crate) fn workspace_dir(state: &AppState, run_id: &str) -> Result<PathBuf> {
+    let id = Path::new(run_id);
+    if id.file_name().is_none_or(|name| name != id.as_os_str()) {
+        return Err("Invalid agent workspace identifier".into());
+    }
+    let root = state.data_dir.join("workspaces");
+    if root.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+        return Err("The agent workspace folder is a symbolic link".into());
+    }
+    let dir = root.join(id);
+    if dir.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+        return Err("The agent worktree is a symbolic link".into());
+    }
+    Ok(dir)
+}
+
+fn stored_workspace(state: &AppState, id: &str, stored: &str) -> Result<PathBuf> {
+    let expected = workspace_dir(state, id)?;
+    if expected != Path::new(stored) {
+        return Err("The recorded worktree is outside this run's workspace".into());
+    }
+    Ok(expected)
 }
 
 /// Runs that were executing when the app last closed cannot still be running. Mark them so the
 /// user can resume them; nothing restarts on its own.
 pub fn recover_interrupted(db: &db::Db) -> Result<()> {
-    let conn = db.conn();
+    let mut db_conn = db.conn();
+    let conn = db_conn.transaction()?;
     conn.execute("UPDATE agent_steps SET status = 'pending', started_at = NULL WHERE status = 'running'", [])?;
     conn.execute(
         "UPDATE agent_runs SET status = 'interrupted', error = 'NEXUS closed while this task was in progress. Resume to continue from the last finished step.', updated_at = ?1
          WHERE status IN ('running', 'queued', 'paused')",
         [db::now()],
     )?;
+    conn.commit()?;
     Ok(())
 }
 
@@ -322,25 +358,20 @@ pub fn create_agent_run<R: Runtime>(
         return Err("Describe the outcome you want in a sentence or more.".into());
     }
     project_root(&state, &project_id)?;
+    let id = db::new_id();
     {
-        let conn = state.db.conn();
-        let limit = crate::exec::load(&conn).max_queued_agents as i64;
+        let scripted = state.agents.client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let mut db_conn = state.db.conn();
+        let conn = db_conn.transaction()?;
+        let limit = crate::exec::load(&conn)?.max_queued_agents as i64;
         let queued: i64 = conn.query_row("SELECT COUNT(*) FROM agent_runs WHERE status = 'queued'", [], |r| r.get(0))?;
         if queued >= limit {
             return Err(AppError::Msg(format!(
                 "{queued} agent tasks are already waiting (Settings → Execution allows {limit}). Let some finish or cancel them first."
             )));
         }
-    }
-    let id = db::new_id();
-    {
-        let conn = state.db.conn();
-        let scripted = state.agents.client.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        let provider: Option<(String, Option<String>, bool, String)> = conn
-            .query_row("SELECT name, default_model, enabled, base_url FROM providers WHERE id = ?1", [&provider_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?))
-            })
-            .optional()?;
+        let live = crate::ai::find_provider(&conn, &provider_id)?;
+        let provider = live.as_ref().map(|p| (p.name.clone(), p.default_model.clone(), p.enabled, p.base_url.clone()));
         // The task is pinned to one connection and one model when it is created. It never
         // falls back to another model or provider later: if this one stops working, the task
         // fails and can be resumed.
@@ -373,9 +404,16 @@ pub fn create_agent_run<R: Runtime>(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?7)",
             params![id, project_id, title, outcome, provider_id, model, now],
         )?;
+        // Pin the endpoint now: later edits to the connection never redirect this task.
+        if let (Some(p), Some(m)) = (&live, &model) {
+            let pin = binding::Binding::of(p, m.clone(), allow_remote == Some(true));
+            binding::store(&conn, &id, &pin)?;
+            log_event(&conn, &id, None, "engine", "info", &format!("Pinned to {}", pin.describe()));
+        }
         insert_pipeline(&conn, &id)?;
         log_event(&conn, &id, None, "engine", "info", "Task created and queued");
         activity::log(&conn, "agent", &format!("Created agent task “{title}”"), Some(&project_id));
+        conn.commit()?;
     }
     engine::pump(&app);
     let run = load_run(&state.db.conn(), &id)?;
@@ -420,7 +458,8 @@ pub fn agent_resume<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, r
         return Ok(());
     }
     {
-        let conn = state.db.conn();
+        let mut db_conn = state.db.conn();
+        let conn = db_conn.transaction()?;
         let run = load_run(&conn, &run_id)?;
         if !matches!(run.status.as_str(), "failed" | "interrupted" | "paused") {
             return Err(AppError::Msg(format!("A {} task cannot be resumed.", run.status)));
@@ -433,18 +472,65 @@ pub fn agent_resume<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, r
         conn.execute("UPDATE agent_steps SET status = 'pending' WHERE run_id = ?1 AND status = 'awaiting_approval'", [&run_id])?;
         set_run_status(&conn, &run_id, "queued", None)?;
         log_event(&conn, &run_id, None, "engine", "info", "Resumed; continuing from the first unfinished step");
+        conn.commit()?;
     }
     engine::pump(&app);
     Ok(())
 }
 
+/// Move a stopped task to a connection's current settings (or another connection). This is the
+/// only way a task's endpoint or model changes after creation, and it is logged.
+#[tauri::command]
+pub fn agent_rebind(
+    state: State<'_, AppState>,
+    run_id: String,
+    provider_id: String,
+    model: Option<String>,
+    allow_remote: Option<bool>,
+) -> Result<Run> {
+    if state.agents.active.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&run_id) {
+        return Err("Stop or pause the task before changing its connection.".into());
+    }
+    let mut db_conn = state.db.conn();
+    let conn = db_conn.transaction()?;
+    let run = load_run(&conn, &run_id)?;
+    if !matches!(run.status.as_str(), "queued" | "failed" | "interrupted" | "paused") {
+        return Err(AppError::Msg(format!("A {} task cannot change its connection.", run.status)));
+    }
+    let p = crate::ai::find_provider(&conn, &provider_id)?.ok_or("Choose an existing connection.")?;
+    if !p.enabled {
+        return Err(AppError::Msg(format!("The connection “{}” is disabled. Enable it first.", p.name)));
+    }
+    if !p.local && allow_remote != Some(true) {
+        return Err(AppError::Msg(format!(
+            "“{}” is not on this machine: this task would send project code to it. Confirm that to continue.",
+            p.name
+        )));
+    }
+    let model = model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .or_else(|| run.model.clone().filter(|_| run.provider_id == p.id))
+        .or(p.default_model.clone().filter(|m| !m.trim().is_empty()))
+        .ok_or("Choose a model for this task.")?;
+    let old = binding::load(&conn, &run_id)?;
+    let new = binding::Binding::of(&p, model, allow_remote == Some(true));
+    binding::store(&conn, &run_id, &new)?;
+    let from = old.map(|b| b.describe()).unwrap_or_else(|| "an unpinned connection".into());
+    log_event(&conn, &run_id, None, "user", "info", &format!("Connection changed by the user from {from} to {}", new.describe()));
+    conn.commit()?;
+    load_run(&db_conn, &run_id)
+}
+
 #[tauri::command]
 pub fn agent_cancel<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, run_id: String) -> Result<()> {
-    if let Some(h) = state.agents.active.lock().unwrap_or_else(|e| e.into_inner()).get(&run_id) {
+    let active = state.agents.active.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = active.get(&run_id) {
         let _ = h.cancel.send(true);
         return Ok(());
     }
-    let conn = state.db.conn();
+    let mut db_conn = state.db.conn();
+    let conn = db_conn.transaction()?;
     let run = load_run(&conn, &run_id)?;
     if !matches!(run.status.as_str(), "queued" | "interrupted" | "paused" | "failed") {
         return Err("This task has already finished.".into());
@@ -455,18 +541,21 @@ pub fn agent_cancel<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, r
     )?;
     set_run_status(&conn, &run_id, "cancelled", None)?;
     log_event(&conn, &run_id, None, "engine", "info", "Cancelled");
-    drop(conn);
-    engine::discard_workspace(&state, &run_id);
+    conn.commit()?;
+    drop(db_conn);
+    drop(active);
+    engine::discard_workspace(&state, &run_id)?;
     engine::notify(&app, &run_id);
     Ok(())
 }
 
 #[tauri::command]
 pub fn delete_agent_run(state: State<'_, AppState>, id: String) -> Result<()> {
-    if state.agents.is_active(&id) {
+    let active = state.agents.active.lock().unwrap_or_else(|e| e.into_inner());
+    if active.contains_key(&id) {
         return Err("Cancel the task before deleting it.".into());
     }
-    engine::discard_workspace(&state, &id);
+    engine::discard_workspace(&state, &id)?;
     state.db.conn().execute("DELETE FROM agent_runs WHERE id = ?1", [&id])?;
     Ok(())
 }
@@ -480,8 +569,11 @@ pub async fn agent_diff(state: State<'_, AppState>, run_id: String) -> Result<wo
         .query_row("SELECT worktree, patch FROM agent_runs WHERE id = ?1", [&run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or("Agent task not found")?;
-    if let Some(dir) = worktree.map(PathBuf::from).filter(|d| d.is_dir()) {
-        return workspace::diff(&dir);
+    if let Some(stored) = worktree {
+        let dir = stored_workspace(&state, &run_id, &stored)?;
+        if dir.try_exists()? {
+            return workspace::diff(&dir);
+        }
     }
     let patch = patch.unwrap_or_default();
     Ok(workspace::Diff { files: files_from_patch(&patch), patch })

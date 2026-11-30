@@ -172,9 +172,15 @@ pub struct KindInfo {
     /// Generation settings this kind accepts.
     pub params: &'static [&'static str],
     pub summary: &'static str,
+    /// The request format NEXUS sends: "openai", "anthropic" or "ollama".
+    pub wire: &'static str,
+    /// What NEXUS itself uses from this kind, stated plainly; a provider's API may offer more.
+    pub capabilities: &'static str,
+    /// The provider's official API documentation.
+    pub docs_url: &'static str,
 }
 
-const KINDS: [KindInfo; 4] = [
+const KINDS: [KindInfo; 6] = [
     KindInfo {
         kind: "ollama",
         label: "Ollama",
@@ -182,6 +188,9 @@ const KINDS: [KindInfo; 4] = [
         needs_key: false,
         params: &["temperature", "top_p", "top_k", "max_tokens", "seed", "repeat_penalty", "think"],
         summary: "Ollama's own API. Reports model details, load time, token counts and memory use.",
+        wire: "ollama",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://github.com/ollama/ollama/blob/main/docs/api.md",
     },
     KindInfo {
         kind: "llamacpp",
@@ -190,6 +199,9 @@ const KINDS: [KindInfo; 4] = [
         needs_key: false,
         params: &["temperature", "top_p", "top_k", "max_tokens", "seed", "repeat_penalty"],
         summary: "A llama-server process serving one GGUF model. Reports context size and timings.",
+        wire: "openai",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://github.com/ggml-org/llama.cpp/tree/master/tools/server",
     },
     KindInfo {
         kind: "openai",
@@ -197,7 +209,12 @@ const KINDS: [KindInfo; 4] = [
         default_url: "http://localhost:1234/v1",
         needs_key: false,
         params: &["temperature", "top_p", "max_tokens", "seed"],
-        summary: "Any endpoint that speaks the OpenAI chat API (LM Studio, vLLM, hosted services). Lists model names only.",
+        summary: "Any endpoint that speaks the OpenAI chat API: OpenAI itself (https://api.openai.com/v1), LM Studio, vLLM and \
+                  other hosted services. Lists model names only. A ChatGPT subscription does not include API access; OpenAI \
+                  needs an API key from platform.openai.com.",
+        wire: "openai",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://platform.openai.com/docs/api-reference/chat",
     },
     KindInfo {
         kind: "anthropic",
@@ -207,8 +224,40 @@ const KINDS: [KindInfo; 4] = [
         // Current Claude models reject temperature, top-p and top-k, so they are not offered.
         params: &["max_tokens"],
         summary: "The Claude API. Remote: requests leave this machine. Needs an API key.",
+        wire: "anthropic",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://docs.claude.com/en/api/messages",
+    },
+    KindInfo {
+        kind: "xai",
+        label: "xAI (Grok)",
+        default_url: "https://api.x.ai/v1",
+        needs_key: true,
+        params: &["temperature", "top_p", "max_tokens", "seed"],
+        summary: "xAI's API through its documented Chat Completions endpoint. Remote: requests leave this machine. Needs an \
+                  xAI API key from console.x.ai; an X or Grok subscription does not include API access.",
+        wire: "openai",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://docs.x.ai/docs/api-reference",
+    },
+    KindInfo {
+        kind: "gemini",
+        label: "Google Gemini",
+        default_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        needs_key: true,
+        params: &["temperature", "top_p", "max_tokens"],
+        summary: "Google's official OpenAI-compatible Gemini endpoint. Remote: requests leave this machine. Needs a Gemini API \
+                  key from Google AI Studio; a Gemini app subscription does not include API access.",
+        wire: "openai",
+        capabilities: STREAM_AND_JSON,
+        docs_url: "https://ai.google.dev/gemini-api/docs/openai",
     },
 ];
+
+/// What every kind supports in NEXUS today. Tool calling, vision and structured-output modes
+/// exist in several of these APIs, but NEXUS does not send them yet, so they are not claimed.
+const STREAM_AND_JSON: &str = "Streaming text in Model Lab; plain JSON replies for agents. NEXUS does not use the \
+                               provider's tool calling, vision or structured-output modes.";
 
 pub fn kind_info(kind: &str) -> Option<&'static KindInfo> {
     KINDS.iter().find(|k| k.kind == kind)

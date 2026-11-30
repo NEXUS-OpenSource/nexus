@@ -10,7 +10,8 @@ pub mod report;
 pub mod resolve;
 
 use crate::error::{AppError, Result};
-use crate::projects::{project_root, read_text, rel, walker};
+use crate::platform::project_files::ProjectFiles;
+use crate::projects::{project_root, rel, walker, MAX_TEXT_BYTES};
 use crate::{activity, ai, db, AppState};
 use extract::{lang_of, Symbol};
 use regex::Regex;
@@ -36,11 +37,17 @@ pub struct IndexData {
 }
 
 /// Walk a project and extract symbols and resolved imports from every supported source file.
-pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> IndexData {
-    let all: BTreeSet<String> =
-        walker(root).flatten().filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false)).map(|e| rel(root, e.path())).collect();
-    let go_module = std::fs::read_to_string(root.join("go.mod"))
-        .ok()
+pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> Result<IndexData> {
+    let reader = ProjectFiles::new(root)?;
+    let mut all = BTreeSet::new();
+    for entry in walker(root) {
+        let entry = entry.map_err(|e| AppError::Msg(format!("Could not finish discovering project files: {e}")))?;
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            all.insert(rel(root, entry.path()));
+        }
+    }
+    let go_module = reader
+        .text(Path::new("go.mod"), MAX_TEXT_BYTES)
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().to_string())));
     let resolver = Resolver { files: &all, go_module };
     let sources: Vec<&String> = all.iter().filter(|p| lang_of(p).is_some()).take(MAX_INDEX_FILES).collect();
@@ -50,7 +57,7 @@ pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> Index
             progress(i, sources.len());
         }
         let (lang, lang_name) = lang_of(path).unwrap();
-        let Some(text) = read_text(&root.join(path.as_str())) else { continue };
+        let Some(text) = reader.text(Path::new(path.as_str()), MAX_TEXT_BYTES) else { continue };
         data.files.push(((*path).clone(), lang_name, text.lines().count() as u64));
         let (symbols, imports) = extract::extract(lang, &text);
         data.symbols.extend(symbols.into_iter().map(|s| ((*path).clone(), s)));
@@ -67,7 +74,7 @@ pub fn build_index(root: &Path, mut progress: impl FnMut(usize, usize)) -> Index
         }
     }
     progress(sources.len(), sources.len());
-    data
+    Ok(data)
 }
 
 /// Replace a project's index atomically.
@@ -183,9 +190,10 @@ pub struct Reference {
 /// Whole-word textual references across indexed files, definitions first.
 pub fn references_in(root: &Path, paths: &[String], definitions: &HashSet<(String, u32)>, name: &str) -> Result<Vec<Reference>> {
     let re = Regex::new(&format!(r"\b{}\b", regex::escape(name))).map_err(|e| AppError::Msg(e.to_string()))?;
+    let reader = ProjectFiles::new(root)?;
     let mut out = vec![];
     'files: for path in paths {
-        let Some(text) = read_text(&root.join(path)) else { continue };
+        let Some(text) = reader.text(Path::new(path), MAX_TEXT_BYTES) else { continue };
         for (i, line) in text.lines().enumerate() {
             if line.len() < 2000 && re.is_match(line) {
                 let n = i as u32 + 1;
@@ -252,7 +260,7 @@ pub fn context_for(conn: &Connection, project_id: &str, path: &str) -> Result<Fi
 }
 
 /// Load indexed files with their text and symbols for retrieval.
-fn load_for_retrieval(root: &Path, paths: Vec<String>, symbols: Vec<(String, String, u32)>) -> Vec<context::IndexedFile> {
+fn load_for_retrieval(reader: &ProjectFiles, paths: Vec<String>, symbols: Vec<(String, String, u32)>) -> Vec<context::IndexedFile> {
     let mut by_path: std::collections::HashMap<String, Vec<(String, u32)>> = Default::default();
     for (path, name, line) in symbols {
         by_path.entry(path).or_default().push((name, line));
@@ -260,7 +268,7 @@ fn load_for_retrieval(root: &Path, paths: Vec<String>, symbols: Vec<(String, Str
     paths
         .into_iter()
         .filter_map(|path| {
-            let text = read_text(&root.join(&path))?;
+            let text = reader.text(Path::new(&path), MAX_TEXT_BYTES)?;
             Some(context::IndexedFile { symbols: by_path.remove(&path).unwrap_or_default(), path, text })
         })
         .collect()
@@ -345,14 +353,16 @@ pub fn architecture_markdown(conn: &Connection, project_id: &str) -> Result<Stri
 }
 
 /// Counts and dates from Git for the report. No names or e-mail addresses leave this function.
-fn git_facts(root: &Path) -> Option<report::GitFacts> {
+/// Repository facts for the report. Runs Git several times, including over the whole history, so
+/// it must never run while the database lock is held.
+pub fn git_facts(root: &Path) -> Option<report::GitFacts> {
     let g = |args: &[&str]| crate::git::git(root, args).ok().map(|s| s.trim().to_string());
     if g(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
         return None;
     }
     let mut facts = report::GitFacts {
         branch: g(&["symbolic-ref", "--quiet", "--short", "HEAD"]).filter(|b| !b.is_empty()),
-        uncommitted: g(&["status", "--porcelain"]).map(|s| s.lines().count() as u64).unwrap_or(0),
+        uncommitted: g(&["status", "--porcelain"]).map(|s| s.lines().count() as u64),
         ..Default::default()
     };
     if let Some(n) = g(&["rev-list", "--count", "HEAD"]).and_then(|n| n.parse().ok()) {
@@ -364,8 +374,9 @@ fn git_facts(root: &Path) -> Option<report::GitFacts> {
     Some(facts)
 }
 
-/// The shareable codebase report for a project, as one HTML document. See [`report`].
-pub fn report_html(conn: &Connection, project_id: &str, root: &Path) -> Result<String> {
+/// The shareable codebase report for a project, as one HTML document. See [`report`]. Git facts
+/// are collected by the caller beforehand (see [`git_facts`]) so no process runs under the lock.
+pub fn report_html(conn: &Connection, project_id: &str, git: Option<report::GitFacts>) -> Result<String> {
     let (name, analysis): (String, Option<String>) =
         conn.query_row("SELECT name, analysis FROM projects WHERE id = ?1", [project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let analysis: serde_json::Value = analysis.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
@@ -459,7 +470,7 @@ pub fn report_html(conn: &Connection, project_id: &str, root: &Path) -> Result<S
         )?,
         manifests,
         findings,
-        git: git_facts(root),
+        git,
     }))
 }
 
@@ -476,10 +487,15 @@ pub async fn save_project_report<R: Runtime>(
     open: bool,
 ) -> Result<Option<String>> {
     let root = project_root(&state, &project_id)?;
+    // Git first, on a blocking worker and without the database lock: other screens and running
+    // agents keep using the database while a large history is read.
+    let git = tauri::async_runtime::spawn_blocking(move || git_facts(&root))
+        .await
+        .map_err(|e| AppError::Msg(format!("Could not read the repository: {e}")))?;
     let (html, name) = {
         let conn = state.db.conn();
         let name: String = conn.query_row("SELECT name FROM projects WHERE id = ?1", [&project_id], |r| r.get(0))?;
-        (report_html(&conn, &project_id, &root)?, name)
+        (report_html(&conn, &project_id, git)?, name)
     };
     let suggested: String = format!("{name}-report.html").chars().filter(|c| !matches!(c, '/' | '\\' | ':')).take(120).collect();
     let dialog = app.clone();
@@ -516,7 +532,7 @@ pub async fn rebuild_index<R: Runtime>(app: AppHandle<R>, state: State<'_, AppSt
         })
     })
     .await
-    .map_err(|e| AppError::Msg(format!("Indexing failed: {e}")))?;
+    .map_err(|e| AppError::Msg(format!("Indexing failed: {e}")))??;
     let mut conn = state.db.conn();
     store_index(&mut conn, &project_id, &data)?;
     activity::log(
@@ -587,7 +603,7 @@ pub(crate) async fn ensure_index(state: &AppState, project_id: &str) -> Result<(
     let root = project_root(state, project_id)?;
     let data = tauri::async_runtime::spawn_blocking(move || build_index(&root, |_, _| {}))
         .await
-        .map_err(|e| AppError::Msg(format!("Indexing failed: {e}")))?;
+        .map_err(|e| AppError::Msg(format!("Indexing failed: {e}")))??;
     store_index(&mut state.db.conn(), project_id, &data)
 }
 
@@ -610,10 +626,10 @@ pub(crate) async fn retrieve_sources(
         related.extend(ctx.imported_by.into_iter().map(|p| (p, "uses the file you asked about")));
     }
     tauri::async_runtime::spawn_blocking(move || {
-        context::retrieve(&question, &load_for_retrieval(&root, paths, symbols), focus.as_deref(), &related)
+        Ok(context::retrieve(&question, &load_for_retrieval(&ProjectFiles::new(&root)?, paths, symbols), focus.as_deref(), &related))
     })
     .await
-    .map_err(|e| AppError::Msg(format!("Retrieval failed: {e}")))
+    .map_err(|e| AppError::Msg(format!("Retrieval failed: {e}")))?
 }
 
 /// Relevant source snippets for a question. Works with no AI provider.
@@ -646,10 +662,10 @@ pub async fn ask_codebase(
     provider_id: String,
     model: Option<String>,
     focus_path: Option<String>,
-    allow_remote: Option<bool>,
+    approved_endpoint: Option<String>,
 ) -> Result<Answer> {
     // Source excerpts leave this machine only when the user allowed it for this question.
-    ai::provider_for_project_data(&state, &provider_id, allow_remote.unwrap_or(false))?;
+    let provider = ai::provider_at_approved_endpoint(&state, &provider_id, approved_endpoint.as_deref())?;
     let sources = retrieve_sources(&state, &project_id, question.clone(), focus_path).await?;
     if sources.is_empty() {
         return Err("No source files matched this question, so there is nothing to ground an answer in. Try naming a file, function or concept from the code.".into());
@@ -659,7 +675,7 @@ pub async fn ask_codebase(
         sources.iter().map(|s| context::Source { text: crate::projects::mask_secrets(&s.text), ..s.clone() }).collect();
     let (system, user) = context::build_prompt(&question, &masked);
     let reply =
-        ai::complete(&state, &provider_id, model, Some(system), vec![ai::ChatMessage { role: "user".into(), content: user }]).await?;
+        ai::complete_at(&state, provider, model, Some(system), vec![ai::ChatMessage { role: "user".into(), content: user }]).await?;
     activity::log(&state.db.conn(), "ai", "Answered a codebase question with cited sources", Some(&project_id));
     Ok(Answer {
         answer: reply.content,
@@ -678,18 +694,17 @@ pub async fn architecture_doc(
     project_id: String,
     provider_id: Option<String>,
     model: Option<String>,
-    allow_remote: Option<bool>,
+    approved_endpoint: Option<String>,
 ) -> Result<String> {
     let doc = architecture_markdown(&state.db.conn(), &project_id)?;
     let Some(provider_id) = provider_id else { return Ok(doc) };
-    ai::provider_for_project_data(&state, &provider_id, allow_remote.unwrap_or(false))?;
+    let provider = ai::provider_at_approved_endpoint(&state, &provider_id, approved_endpoint.as_deref())?;
     let system = "You are a software architect. Using only the facts in the document provided, write a short narrative \
                   overview (two or three paragraphs) of how this system is organised and what a new contributor should \
                   read first. Do not invent components that are not listed."
         .to_string();
     let reply =
-        ai::complete(&state, &provider_id, model, Some(system), vec![ai::ChatMessage { role: "user".into(), content: doc.clone() }])
-            .await?;
+        ai::complete_at(&state, provider, model, Some(system), vec![ai::ChatMessage { role: "user".into(), content: doc.clone() }]).await?;
     let split = doc.find("## Overview").unwrap_or(0);
     Ok(format!("{}## Narrative (AI-generated by {})\n\n{}\n\n{}", &doc[..split], reply.model, reply.content.trim(), &doc[split..]))
 }
@@ -725,7 +740,7 @@ mod tests {
         let out = std::env::var("NEXUS_REPORT_OUT").expect("NEXUS_REPORT_OUT");
         let name = root.file_name().unwrap().to_string_lossy().into_owned();
         let analysis = crate::projects::analyze(&root);
-        let data = build_index(&root, |_, _| {});
+        let data = build_index(&root, |_, _| {}).unwrap();
         let db = db::Db::in_memory().unwrap();
         let mut conn = db.conn();
         conn.execute(
@@ -734,7 +749,7 @@ mod tests {
         )
         .unwrap();
         store_index(&mut conn, "p", &data).unwrap();
-        std::fs::write(&out, report_html(&conn, "p", &root).unwrap()).unwrap();
+        std::fs::write(&out, report_html(&conn, "p", git_facts(&root)).unwrap()).unwrap();
     }
 
     /// The shareable report: built from the index and analysis, never contains source text,
@@ -757,7 +772,7 @@ mod tests {
                 params!["demo <script>alert(1)</script>", analysis.to_string()],
             )
             .unwrap();
-        let html = report_html(&db.conn(), "p", &dir).unwrap();
+        let html = report_html(&db.conn(), "p", git_facts(&dir)).unwrap();
         // What it shows.
         assert!(html.contains("<svg class=\"graph\"") && html.contains("src/lib"), "module graph");
         assert!(html.contains("react") && html.contains("^19.0.0"), "declared dependencies");
@@ -775,8 +790,26 @@ mod tests {
         assert!(html.contains("<a href=\"https://github.com/yazhiniyanMS/nexus\">"));
         // Without an index there is nothing to report.
         db.conn().execute("DELETE FROM intel_files", []).unwrap();
-        assert!(report_html(&db.conn(), "p", &dir).unwrap_err().to_string().contains("Build the code index first"));
+        assert!(report_html(&db.conn(), "p", None).unwrap_err().to_string().contains("Build the code index first"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Git facts come from a real repository; a failed `git status` is reported as unknown, not as
+    /// zero changes, and building the report itself starts no process.
+    #[test]
+    fn git_facts_are_collected_outside_the_report_and_failures_stay_visible() {
+        let repo = crate::agents::workspace::tests::repo(&[("a.txt", "one\n")]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let facts = git_facts(&repo).expect("a repository");
+        assert_eq!((facts.commits, facts.uncommitted), (1, Some(1)));
+        assert!(git_facts(&std::env::temp_dir().join(format!("not-a-repo-{}", db::new_id()))).is_none());
+
+        let (db, dir, _) = indexed();
+        let unknown = report::GitFacts { uncommitted: None, ..facts };
+        let html = report_html(&db.conn(), "p", Some(unknown)).unwrap();
+        assert!(html.contains("unknown (git status failed)"), "a failed status is not shown as zero");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 
     /// A small mixed project indexed into an in-memory database.
@@ -790,7 +823,7 @@ mod tests {
             ("node_modules/dep/index.js", "export function hidden() {}\n"),
             ("README.md", "greet is documented here\n"),
         ]);
-        let data = build_index(&dir, |_, _| {});
+        let data = build_index(&dir, |_, _| {}).unwrap();
         let db = db::Db::in_memory().unwrap();
         {
             let mut conn = db.conn();
@@ -884,11 +917,43 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stale_index_paths_cannot_read_replaced_directories_or_files() {
+        use std::os::unix::fs::symlink;
+        let root = crate::projects::tests::temp_project(&[("src/local.rs", "local"), ("leaf.rs", "local")]);
+        let outside = crate::projects::tests::temp_project(&[("local.rs", "outside")]);
+        let cached = vec!["src/local.rs".to_string(), "leaf.rs".to_string()];
+        std::fs::rename(root.join("src"), root.join("old")).unwrap();
+        symlink(&outside, root.join("src")).unwrap();
+        std::fs::remove_file(root.join("leaf.rs")).unwrap();
+        symlink(outside.join("local.rs"), root.join("leaf.rs")).unwrap();
+        let reader = ProjectFiles::new(&root).unwrap();
+        assert!(load_for_retrieval(&reader, cached.clone(), vec![]).is_empty());
+        assert!(references_in(&root, &cached, &HashSet::new(), "outside").unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn an_unavailable_root_is_not_a_successfully_built_empty_index() {
+        let absent = std::env::temp_dir().join(db::new_id());
+        assert!(build_index(&absent, |_, _| {}).is_err());
+        std::fs::create_dir(&absent).unwrap();
+        assert!(build_index(&absent, |_, _| {}).unwrap().files.is_empty());
+        std::fs::remove_dir(absent).unwrap();
+    }
+
     #[test]
     fn retrieves_sources_for_a_question_from_disk() {
         let (db, dir, _) = indexed();
         let (paths, symbols) = retrieval_inputs(&db.conn(), "p").unwrap();
-        let sources = context::retrieve("how does greet format a name?", &load_for_retrieval(&dir, paths, symbols), None, &[]);
+        let sources = context::retrieve(
+            "how does greet format a name?",
+            &load_for_retrieval(&ProjectFiles::new(&dir).unwrap(), paths, symbols),
+            None,
+            &[],
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(sources[0].path, "src/lib/greeter.ts");
         assert!(sources.iter().any(|s| s.path == "src/lib/format.ts"));

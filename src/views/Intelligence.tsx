@@ -257,7 +257,7 @@ function AskTab({ projectId, ws, providers }: { projectId: string; ws: Workspace
     setAnswer(undefined);
     try {
       if (providerId) {
-        const a = await api.askCodebase(projectId, q, providerId, choice.model.trim() || null, focus, choice.allowRemote);
+        const a = await api.askCodebase(projectId, q, providerId, choice.model.trim() || null, focus, choice.allowRemote ? choice.provider?.base_url ?? null : null);
         setAnswer(a);
         setSources(a.sources);
       } else {
@@ -344,7 +344,7 @@ function DocsTab({ projectId, name, providers }: { projectId: string; name: stri
     setError(undefined);
     setNote(undefined);
     try {
-      setDoc(await api.architectureDoc(projectId, withProvider || null, withProvider ? choice.model.trim() || null : null, choice.allowRemote));
+      setDoc(await api.architectureDoc(projectId, withProvider || null, withProvider ? choice.model.trim() || null : null, choice.allowRemote ? choice.provider?.base_url ?? null : null));
     } catch (e) {
       setError(errorText(e));
     } finally {

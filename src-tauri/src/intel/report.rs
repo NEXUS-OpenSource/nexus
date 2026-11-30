@@ -45,7 +45,8 @@ pub struct GitFacts {
     pub contributors: u64,
     pub first_commit: Option<String>,
     pub last_commit: Option<String>,
-    pub uncommitted: u64,
+    /// None when `git status` failed: shown as unknown, never as zero.
+    pub uncommitted: Option<u64>,
 }
 
 /// Escape text for HTML element content and attribute values.
@@ -451,7 +452,7 @@ pub fn render(d: &ReportInput) -> String {
             ("Contributors", num(g.contributors)),
             ("First commit", g.first_commit.clone().unwrap_or_default()),
             ("Last commit", g.last_commit.clone().unwrap_or_default()),
-            ("Uncommitted changes when generated", num(g.uncommitted)),
+            ("Uncommitted changes when generated", g.uncommitted.map(num).unwrap_or_else(|| "unknown (git status failed)".into())),
         ];
         for (k, v) in rows {
             let _ = write!(o, "<tr><td style=\"color:var(--dim);width:40%\">{k}</td><td>{}</td></tr>", esc(&v));

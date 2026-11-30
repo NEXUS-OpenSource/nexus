@@ -140,6 +140,13 @@ impl Default for ExecSettings {
 
 impl ExecSettings {
     fn validate(&self) -> Result<()> {
+        for (level, what) in [(self.task_level, "tasks"), (self.agent_level, "agent commands")] {
+            available(level).map_err(|e| AppError::Msg(format!("For {what}: {e}")))?;
+        }
+        self.validate_limits()
+    }
+
+    fn validate_limits(&self) -> Result<()> {
         let secs = |v: u64, what: &str| -> Result<()> {
             if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&v) {
                 return Err(AppError::Msg(format!("{what} must be between {MIN_TIMEOUT_SECS} seconds and 24 hours")));
@@ -148,9 +155,6 @@ impl ExecSettings {
         };
         secs(self.task_timeout_secs, "The task time limit")?;
         secs(self.agent_timeout_secs, "The agent command time limit")?;
-        for (level, what) in [(self.task_level, "tasks"), (self.agent_level, "agent commands")] {
-            available(level).map_err(|e| AppError::Msg(format!("For {what}: {e}")))?;
-        }
         if !(16..=10_240).contains(&self.output_limit_kb) {
             return Err("Output kept per command must be between 16 KB and 10 MB".into());
         }
@@ -175,25 +179,33 @@ impl ExecSettings {
 
 const KEY: &str = "exec";
 
-/// The stored settings. Anything stored that is no longer valid (a level whose backend went
-/// away, for example) falls back to the default for that field.
-pub fn load(conn: &rusqlite::Connection) -> ExecSettings {
-    let mut s: ExecSettings = crate::settings::get(conn, KEY).unwrap_or_default();
-    let d = ExecSettings::default();
-    if available(s.task_level).is_err() {
-        s.task_level = d.task_level;
+/// Preserve stored isolation choices even when the current machine cannot enforce them.
+pub fn load(conn: &rusqlite::Connection) -> Result<ExecSettings> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?1", [KEY], |r| r.get(0)).optional()?;
+    let Some(raw) = raw else { return Ok(ExecSettings::default()) };
+    let unreadable = || {
+        AppError::Msg(
+            "The saved execution policy could not be read. Review and save your choices in Settings → Execution before running commands."
+                .into(),
+        )
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unreadable())?;
+    // A missing row is first use. An existing row must name both levels before
+    // serde defaults may fill in limit fields added in later versions.
+    if value.get("task_level").is_none() || value.get("agent_level").is_none() {
+        return Err(unreadable());
     }
-    if available(s.agent_level).is_err() {
-        s.agent_level = d.agent_level;
-    }
-    if s.validate().is_err() {
+    let mut s: ExecSettings = serde_json::from_value(value).map_err(|_| unreadable())?;
+    if s.validate_limits().is_err() {
+        let d = ExecSettings::default();
         // Keep the user's levels and allowed variables; reset numbers that are out of range.
         let keep = (s.task_level, s.agent_level, s.allowed_env.clone());
         s = ExecSettings { task_level: keep.0, agent_level: keep.1, allowed_env: keep.2, ..d };
         s.allowed_env.retain(|n| env::valid_name(n));
         s.allowed_env.truncate(64);
     }
-    s
+    Ok(s)
 }
 
 /// How one command runs.
@@ -258,11 +270,13 @@ pub struct Capabilities {
     backend: Option<&'static str>,
     os: &'static str,
     levels: Vec<LevelInfo>,
+    defaults: ExecSettings,
 }
 
 #[tauri::command]
 pub fn exec_capabilities() -> Capabilities {
     Capabilities {
+        defaults: ExecSettings::default(),
         backend: sandbox::backend().name(),
         os: std::env::consts::OS,
         levels: [Level::Trusted, Level::Restricted, Level::Isolated]
@@ -273,12 +287,16 @@ pub fn exec_capabilities() -> Capabilities {
 }
 
 #[tauri::command]
-pub fn exec_settings_get(state: State<'_, AppState>) -> ExecSettings {
+pub fn exec_settings_get(state: State<'_, AppState>) -> Result<ExecSettings> {
     load(&state.db.conn())
 }
 
 #[tauri::command]
-pub fn exec_settings_set(state: State<'_, AppState>, settings: ExecSettings) -> Result<ExecSettings> {
+pub fn exec_settings_set<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    settings: ExecSettings,
+) -> Result<ExecSettings> {
     let mut s = settings;
     s.allowed_env = s.allowed_env.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
     s.allowed_env.dedup();
@@ -291,6 +309,8 @@ pub fn exec_settings_set(state: State<'_, AppState>, settings: ExecSettings) -> 
         &format!("Execution settings changed: tasks {}, agent commands {}", s.task_level.label(), s.agent_level.label()),
         None,
     );
+    drop(conn);
+    crate::agents::engine::pump(&app);
     Ok(s)
 }
 
@@ -312,11 +332,49 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         let db = crate::db::Db::in_memory().unwrap();
-        crate::settings::set(&db.conn(), KEY, &serde_json::json!({"task_timeout_secs": 0, "allowed_env": ["GITHUB_TOKEN", "a b"]}))
+        crate::settings::set(&db.conn(), KEY, &serde_json::json!({"task_level":"isolated", "agent_level":"restricted", "task_timeout_secs": 0, "allowed_env": ["GITHUB_TOKEN", "a b"]}))
             .unwrap();
-        let loaded = load(&db.conn());
+        let loaded = load(&db.conn()).unwrap();
         assert_eq!(loaded.task_timeout_secs, ExecSettings::default().task_timeout_secs);
         assert_eq!(loaded.allowed_env, vec!["GITHUB_TOKEN".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn saved_confinement_reaches_both_command_policies() {
+        let db = crate::db::Db::in_memory().unwrap();
+        let saved =
+            ExecSettings { task_level: Level::Isolated, agent_level: Level::Restricted, task_timeout_secs: 123, ..ExecSettings::default() };
+        crate::settings::set(&db.conn(), KEY, &saved).unwrap();
+        let loaded = load(&db.conn()).unwrap();
+        assert_eq!(loaded, saved);
+        let task = Policy::for_task(&loaded, None, None);
+        let agent = Policy::for_agent(&loaded, None);
+        assert_eq!(task.level, Level::Isolated);
+        assert_eq!(agent.level, Level::Restricted);
+        if sandbox::backend() == &sandbox::Backend::None {
+            let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+            for policy in [&task, &agent] {
+                let spec = crate::jobs::RunSpec { command: "echo hello", cwd: Path::new("."), policy };
+                let error = crate::jobs::run_command(&spec, &mut cancel, |_| {}).await.err().expect("command must be refused");
+                assert!(error.to_string().contains("not available"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_execution_settings_cannot_authorize_a_command() {
+        let db = crate::db::Db::in_memory().unwrap();
+        let conn = db.conn();
+        assert_eq!(load(&conn).unwrap(), ExecSettings::default());
+        for invalid in ["{", "{}", "[]", r#"{"task_level":"trusted"}"#, r#"{"task_level":"unrecognized","agent_level":"isolated"}"#, "null"]
+        {
+            conn.execute("INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?1,?2,'')", rusqlite::params![KEY, invalid])
+                .unwrap();
+            assert!(load(&conn).unwrap_err().to_string().contains("Settings"));
+            assert_eq!(conn.query_row("SELECT value FROM settings WHERE key=?1", [KEY], |r| r.get::<_, String>(0)).unwrap(), invalid);
+        }
+        conn.execute_batch("DROP TABLE settings").unwrap();
+        assert!(load(&conn).is_err());
     }
 
     #[test]

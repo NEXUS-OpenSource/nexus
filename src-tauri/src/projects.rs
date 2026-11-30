@@ -33,7 +33,7 @@ const SKIP_DIRS: &[&str] = &[
     "Pods",
 ];
 const MAX_FILES: usize = 60_000;
-const MAX_TEXT_BYTES: u64 = 1_500_000;
+pub(crate) const MAX_TEXT_BYTES: u64 = 1_500_000;
 const MAX_ISSUES_PER_KIND: usize = 40;
 
 /// Walk a project honouring .gitignore and skipping well-known generated directories.
@@ -47,19 +47,6 @@ pub fn walker(root: &Path) -> ignore::Walk {
             !(is_dir && SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
         })
         .build()
-}
-
-/// Read a file as text, returning None for binary, oversized or unreadable files.
-pub fn read_text(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_TEXT_BYTES {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    if bytes.iter().take(8000).any(|b| *b == 0) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Display a path relative to the project root using forward slashes on every OS.
@@ -351,6 +338,7 @@ const FRAMEWORK_HINTS: &[(&str, &str)] = &[
 ];
 
 pub fn analyze(root: &Path) -> Analysis {
+    let reader = platform::project_files::ProjectFiles::new(root).ok();
     let mut langs: BTreeMap<&'static str, LanguageStat> = BTreeMap::new();
     let mut dirs: BTreeMap<String, u64> = BTreeMap::new();
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
@@ -399,7 +387,7 @@ pub fn analyze(root: &Path) -> Analysis {
         }
 
         let lang = language_for(path);
-        let text = if lang.is_some() || depth <= 3 { read_text(path) } else { None };
+        let text = if lang.is_some() || depth <= 3 { reader.as_ref().and_then(|r| r.text(Path::new(&relp), MAX_TEXT_BYTES)) } else { None };
 
         // Manifests: dependency mapping + framework detection (shallow only, to skip vendored copies).
         if depth <= 3 {
@@ -645,7 +633,7 @@ pub(crate) fn remove(state: &AppState, id: &str) -> Result<()> {
     // Agent workspaces are Git worktrees registered in the project's repository; remove them
     // while the project's path is still known.
     for (run, _) in &runs {
-        crate::agents::engine::discard_workspace(state, run);
+        crate::agents::engine::discard_workspace(state, run)?;
     }
     let conn = state.db.conn();
     let name: Option<String> = conn.query_row("SELECT name FROM projects WHERE id = ?1", [id], |r| r.get(0)).optional()?;
@@ -717,11 +705,11 @@ fn human_size(n: u64) -> String {
 }
 
 /// Read the start of a file for display. Large files are cut at a line boundary; binary files are refused.
-pub fn preview_file(file: &Path) -> Result<FilePreview> {
+fn preview_file(file: fs::File) -> Result<FilePreview> {
     use std::io::Read;
-    let size = fs::metadata(file)?.len();
+    let size = file.metadata()?.len();
     let mut bytes = Vec::new();
-    fs::File::open(file)?.take(PREVIEW_BYTES).read_to_end(&mut bytes)?;
+    file.take(PREVIEW_BYTES).read_to_end(&mut bytes)?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
         return Err(AppError::Msg(format!("This is a binary file ({}), so it cannot be shown as text.", human_size(size))));
     }
@@ -744,10 +732,9 @@ pub fn read_file(state: State<'_, AppState>, project_id: String, path: String) -
         }
         other => other,
     })?;
-    if !file.is_file() {
-        return Err("This is a folder, not a file.".into());
-    }
-    preview_file(&file).map_err(|e| match e {
+    let root = platform::paths::canonical(&root)?;
+    let relative = file.strip_prefix(&root).map_err(|_| AppError::from("Path is outside the project"))?;
+    platform::project_files::ProjectFiles::new(&root)?.open(relative).map_err(AppError::from).and_then(preview_file).map_err(|e| match e {
         AppError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
             AppError::Msg(format!("NEXUS does not have permission to read {path}."))
         }
@@ -872,15 +859,15 @@ pub mod tests {
         let dir = temp_project(&[("small.rs", "fn main() {}\n"), ("big.log", &big)]);
         fs::write(dir.join("image.bin"), [0x89u8, b'P', b'N', b'G', 0, 0, 1, 2]).unwrap();
 
-        let small = preview_file(&dir.join("small.rs")).unwrap();
+        let small = preview_file(fs::File::open(dir.join("small.rs")).unwrap()).unwrap();
         assert_eq!((small.content.as_str(), small.truncated), ("fn main() {}\n", false));
 
-        let large = preview_file(&dir.join("big.log")).unwrap();
+        let large = preview_file(fs::File::open(dir.join("big.log")).unwrap()).unwrap();
         assert!(large.truncated);
         assert_eq!(large.size, big.len() as u64);
         assert!(large.content.len() as u64 <= PREVIEW_BYTES && large.content.ends_with("line of text\n"));
 
-        let err = preview_file(&dir.join("image.bin")).unwrap_err().to_string();
+        let err = preview_file(fs::File::open(dir.join("image.bin")).unwrap()).unwrap_err().to_string();
         assert!(err.contains("binary file"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
     }

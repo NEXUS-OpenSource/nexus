@@ -2,12 +2,13 @@
 //! retries, pause, cancellation and a persisted trace. State is written to SQLite before anything
 //! else happens, so a run can always be resumed from its last finished step.
 
+use super::binding::{self, BoundClient};
 use super::roles::{self, Capability, Changes, Plan, ReviewReport, Role};
 use super::{
     insert_step, load_run, load_steps, log_event, set_run_status, set_step, workspace, workspace_dir, Handle, Step, EVENT_CHANGED,
     EVENT_OUTPUT,
 };
-use crate::ai::{ModelClient, ProviderClient};
+use crate::ai::ModelClient;
 use crate::error::AppError;
 use crate::projects::project_root;
 use crate::{activity, intel, jobs, tasks, AppState};
@@ -15,7 +16,7 @@ use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -45,64 +46,64 @@ pub(crate) fn notify<R: Runtime>(app: &AppHandle<R>, run_id: &str) {
 }
 
 /// Store the final patch and delete the run's workspace.
-pub(crate) fn discard_workspace(state: &AppState, run_id: &str) {
-    let found: Option<(String, Option<String>)> = state
-        .db
-        .conn()
-        .query_row("SELECT p.path, r.worktree FROM agent_runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?1", [run_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .ok();
-    let Some((project, Some(worktree))) = found else { return };
-    let dir = PathBuf::from(worktree);
-    if dir.is_dir() {
-        if let Ok(d) = workspace::diff(&dir) {
-            let _ = state.db.conn().execute("UPDATE agent_runs SET patch = ?1 WHERE id = ?2", params![d.patch, run_id]);
-        }
-        workspace::remove(Path::new(&project), &dir);
+pub(crate) fn discard_workspace(state: &AppState, run_id: &str) -> crate::error::Result<()> {
+    let (project, stored): (String, Option<String>) = state.db.conn().query_row(
+        "SELECT p.path, r.worktree FROM agent_runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(stored) = stored else { return Ok(()) };
+    let dir = super::stored_workspace(state, run_id, &stored)?;
+    if dir.try_exists()? {
+        let diff = workspace::diff(&dir)?;
+        state.db.conn().execute("UPDATE agent_runs SET patch = ?1 WHERE id = ?2", params![diff.patch, run_id])?;
+        workspace::remove(Path::new(&project), &dir)?;
     }
-    let _ = state.db.conn().execute("UPDATE agent_runs SET worktree = NULL WHERE id = ?1", [run_id]);
+    state.db.conn().execute("UPDATE agent_runs SET worktree = NULL WHERE id = ?1", [run_id])?;
+    Ok(())
 }
 
 /// Start queued runs while there is capacity.
 pub fn pump<R: Runtime>(app: &AppHandle<R>) {
-    let state = app.state::<AppState>();
     loop {
-        let running: Vec<String> = state.agents.active.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
-        let limit = crate::exec::load(&state.db.conn()).max_concurrent_agents as usize;
-        if running.len() >= limit {
-            return;
-        }
-        let queued: Vec<String> = {
-            let conn = state.db.conn();
-            let Ok(mut stmt) = conn.prepare("SELECT id FROM agent_runs WHERE status = 'queued' ORDER BY created_at, id") else { return };
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0));
-            match rows {
-                Ok(rows) => rows.flatten().collect(),
-                Err(_) => return,
+        match claim_next(app) {
+            Ok(Some(run)) => start(run),
+            Ok(None) => return,
+            Err(error) => {
+                activity::log(&app.state::<AppState>().db.conn(), "agent", &format!("Agent queue paused: {error}"), None);
+                return;
             }
-        };
-        let Some(next) = queued.into_iter().find(|id| !running.contains(id)) else { return };
-        start(app.clone(), next);
+        }
     }
 }
 
-fn start<R: Runtime>(app: AppHandle<R>, run_id: String) {
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (pause_tx, pause_rx) = watch::channel(false);
-    let (decide_tx, decide_rx) = mpsc::unbounded_channel();
-    {
-        let state = app.state::<AppState>();
-        let mut active = state.agents.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains_key(&run_id) {
-            return;
-        }
-        active.insert(run_id.clone(), Handle { cancel: cancel_tx, pause: pause_tx, decisions: decide_tx });
-        let _ = set_run_status(&state.db.conn(), &run_id, "running", None);
+/// Reserve capacity and persist the running status before exposing the handle or starting work.
+fn claim_next<R: Runtime>(app: &AppHandle<R>) -> crate::error::Result<Option<Driver<R>>> {
+    use rusqlite::OptionalExtension;
+    let state = app.state::<AppState>();
+    let mut active = state.agents.active.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = state.db.conn();
+    let settings = crate::exec::load(&conn)?;
+    if active.len() >= settings.max_concurrent_agents as usize {
+        return Ok(None);
     }
+    let next: Option<String> = conn
+        .query_row("SELECT id FROM agent_runs WHERE status='queued' ORDER BY created_at, id LIMIT 1", [], |row| row.get(0))
+        .optional()?;
+    let Some(run_id) = next else { return Ok(None) };
+    set_run_status(&conn, &run_id, "running", None)?;
+    let (cancel_tx, cancel) = watch::channel(false);
+    let (pause_tx, pause) = watch::channel(false);
+    let (decide_tx, decisions) = mpsc::unbounded_channel();
+    active.insert(run_id.clone(), Handle { cancel: cancel_tx, pause: pause_tx, decisions: decide_tx });
+    Ok(Some(Driver { app: app.clone(), run_id, cancel, pause, decisions }))
+}
+
+fn start<R: Runtime>(mut run: Driver<R>) {
+    let app = run.app.clone();
+    let run_id = run.run_id.clone();
     notify(&app, &run_id);
     tauri::async_runtime::spawn(async move {
-        let mut run = Driver { app: app.clone(), run_id: run_id.clone(), cancel: cancel_rx, pause: pause_rx, decisions: decide_rx };
         let outcome = run.drive().await;
         let state = app.state::<AppState>();
         let (status, error) = match outcome {
@@ -110,17 +111,18 @@ fn start<R: Runtime>(app: AppHandle<R>, run_id: String) {
             Err(Stop::Cancelled) => ("cancelled", None),
             Err(Stop::Failed(message)) => ("failed", Some(message)),
         };
-        {
-            let conn = state.db.conn();
+        let saved = (|| -> crate::error::Result<()> {
+            let mut db_conn = state.db.conn();
+            let conn = db_conn.transaction()?;
             if status != "failed" {
                 // Nothing else will run: close out whatever was still open.
                 let leftover = if status == "cancelled" { "cancelled" } else { "skipped" };
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE agent_steps SET status = ?1 WHERE run_id = ?2 AND status IN ('pending', 'running', 'awaiting_approval')",
                     params![leftover, run_id],
-                );
+                )?;
             }
-            let _ = set_run_status(&conn, &run_id, status, error.as_deref());
+            set_run_status(&conn, &run_id, status, error.as_deref())?;
             log_event(
                 &conn,
                 &run_id,
@@ -135,10 +137,20 @@ fn start<R: Runtime>(app: AppHandle<R>, run_id: String) {
             if let Ok(r) = load_run(&conn, &run_id) {
                 activity::log(&conn, "agent", &format!("Agent task “{}” {status}", r.title), Some(&r.project_id));
             }
-        }
+            conn.commit()?;
+            Ok(())
+        })();
         // A failed run keeps its workspace so it can be resumed; every other ending cleans up.
-        if status != "failed" {
-            discard_workspace(&state, &run_id);
+        if let Err(error) = saved {
+            let message = format!("Could not persist the final run state: {error}");
+            activity::log(&state.db.conn(), "agent", &message, None);
+        } else if status != "failed" {
+            if let Err(error) = discard_workspace(&state, &run_id) {
+                let message = format!("Workspace cleanup failed: {error}");
+                let conn = state.db.conn();
+                log_event(&conn, &run_id, None, "engine", "error", &message);
+                activity::log(&conn, "agent", &message, None);
+            }
         }
         state.agents.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&run_id);
         notify(&app, &run_id);
@@ -181,6 +193,7 @@ struct OutputEvent<'a> {
 pub(super) fn project_docs(root: &Path) -> Vec<(String, String)> {
     const MAX_FILES: usize = 2;
     const MAX_CHARS: usize = 6_000;
+    let Ok(reader) = crate::platform::project_files::ProjectFiles::new(root) else { return vec![] };
     let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
     let mut names: Vec<String> = entries
         .flatten()
@@ -197,7 +210,7 @@ pub(super) fn project_docs(root: &Path) -> Vec<(String, String)> {
     names.sort_by_key(|n| (!n.to_lowercase().starts_with("readme"), n.clone()));
     names
         .into_iter()
-        .filter_map(|name| crate::projects::read_text(&root.join(&name)).map(|text| (name, truncate(&text, MAX_CHARS))))
+        .filter_map(|name| reader.text(Path::new(&name), crate::projects::MAX_TEXT_BYTES).map(|text| (name, truncate(&text, MAX_CHARS))))
         .filter(|(_, text)| !text.trim().is_empty())
         .take(MAX_FILES)
         .collect()
@@ -234,14 +247,21 @@ impl<R: Runtime> Driver<R> {
         let steps = load_steps(&conn, &self.run_id)?;
         for step in steps.iter().filter(|s| s.status == "pending") {
             let deps: Vec<&Step> = steps.iter().filter(|s| step.depends_on.contains(&s.id)).collect();
-            // A failed test command is a result to report, not a reason to stop.
-            let done = |d: &Step| matches!(d.status.as_str(), "completed" | "skipped") || (d.kind == "command" && d.status == "failed");
+            if deps.len() != step.depends_on.len() {
+                return Err(Stop::Failed(format!("Step “{}” has missing or duplicate dependencies.", step.title)));
+            }
+            // Failed or declined test commands are evidence for review. Only a
+            // completed non-command prerequisite authorizes its dependants.
+            let done = |d: &Step| d.status == "completed" || (d.kind == "command" && matches!(d.status.as_str(), "failed" | "skipped"));
             if deps.iter().all(|d| done(d)) {
+                if step.kind == "develop" && !steps.iter().any(|s| s.kind == "plan_approval" && s.status == "completed") {
+                    return Err(Stop::Failed("A recorded plan approval is required before editing the workspace.".into()));
+                }
                 return Ok(Some(step.clone()));
             }
-            if deps.iter().any(|d| !done(d) && matches!(d.status.as_str(), "failed" | "rejected" | "cancelled")) {
-                set_step(&conn, &step.id, "skipped", None, Some("A step this depends on did not complete"))?;
-            }
+        }
+        if steps.iter().any(|s| s.status == "pending") || !steps.iter().any(|s| s.kind == "apply" && s.status == "completed") {
+            return Err(Stop::Failed("The run has unfinished steps or lacks a completed integration decision.".into()));
         }
         Ok(None)
     }
@@ -286,6 +306,12 @@ impl<R: Runtime> Driver<R> {
         let mut last = String::new();
         for attempt in 1..=MODEL_ATTEMPTS {
             state.db.conn().execute("UPDATE agent_steps SET attempts = ?1 WHERE id = ?2", params![attempt, step.id])?;
+            // A changed or removed connection is final: retrying could only send the request
+            // somewhere this task was not created for.
+            if let Err(e) = client.verify(&state) {
+                self.log(Some(step), role.id(), "error", &e.to_string());
+                return Err(Stop::Failed(e.to_string()));
+            }
             self.log(Some(step), role.id(), "model", &format!("Asking the model (attempt {attempt} of {MODEL_ATTEMPTS})"));
             let reply = tokio::select! {
                 _ = self.cancel.changed() => return Err(Stop::Cancelled),
@@ -331,16 +357,39 @@ impl<R: Runtime> Driver<R> {
         let state = app.state::<AppState>();
         let run = load_run(&state.db.conn(), &self.run_id)?;
         let project = project_root(&state, &run.project_id)?;
-        let client: Arc<dyn ModelClient> = match state.agents.client.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let scripted = state.agents.client.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let client: Arc<dyn ModelClient> = match scripted {
             Some(scripted) => scripted,
-            None => Arc::new(ProviderClient { provider_id: run.provider_id.clone(), model: run.model.clone() }),
+            None => {
+                let pinned = binding::load(&state.db.conn(), &self.run_id)?;
+                let pinned = match pinned {
+                    Some(b) => b,
+                    None => {
+                        let b = binding::adopt_legacy(&state.db.conn(), &self.run_id, &run.provider_id, run.model.clone())?;
+                        self.log(
+                            None,
+                            "engine",
+                            "info",
+                            &format!("Pinned to {} (task created before connections were pinned)", b.describe()),
+                        );
+                        b
+                    }
+                };
+                Arc::new(BoundClient { binding: pinned })
+            }
         };
 
         // Isolated workspace: created once, reused when a run is resumed.
-        let worktree = match run.worktree.as_deref().map(PathBuf::from).filter(|d| d.is_dir()) {
-            Some(dir) => dir,
+        let worktree = match run.worktree.as_deref() {
+            Some(stored) => {
+                let dir = super::stored_workspace(&state, &self.run_id, stored)?;
+                if !dir.is_dir() {
+                    return Err(Stop::Failed("The run's worktree is missing. Restore it before resuming.".into()));
+                }
+                dir
+            }
             None => {
-                let dir = workspace_dir(&state, &self.run_id);
+                let dir = workspace_dir(&state, &self.run_id)?;
                 let base = workspace::create(&project, &dir)?;
                 state.db.conn().execute(
                     "UPDATE agent_runs SET worktree = ?1, base_commit = ?2 WHERE id = ?3",
@@ -566,7 +615,8 @@ impl<R: Runtime> Driver<R> {
         let state = self.app.state::<AppState>();
         {
             // Each command becomes its own step, so each gets its own approval and its own record.
-            let conn = state.db.conn();
+            let mut db_conn = state.db.conn();
+            let conn = db_conn.transaction()?;
             let n = commands.len() as i64;
             conn.execute(
                 "UPDATE agent_steps SET position = position + ?1 WHERE run_id = ?2 AND position > ?3",
@@ -591,9 +641,12 @@ impl<R: Runtime> Driver<R> {
                 deps.extend(ids.iter().cloned());
                 conn.execute("UPDATE agent_steps SET depends_on = ?1 WHERE id = ?2", params![serde_json::to_string(&deps)?, review.id])?;
             }
+            set_step(&conn, &step.id, "completed", Some(&serde_json::to_string(&commands)?), None)?;
+            conn.commit()?;
         }
         self.log(Some(step), Role::Testing.id(), "tool", &format!("Found {} test command(s); each needs your approval", commands.len()));
-        self.update(step, "completed", Some(&serde_json::to_string(&commands)?), None)
+        notify(&self.app, &self.run_id);
+        Ok(())
     }
 
     async fn command(&mut self, step: &Step, worktree: &Path) -> Flow<()> {
@@ -611,7 +664,10 @@ impl<R: Runtime> Driver<R> {
         let policy = {
             let state = self.app.state::<AppState>();
             let settings = crate::exec::load(&state.db.conn());
-            crate::exec::Policy::for_agent(&settings, Some(&state.data_dir))
+            match settings {
+                Ok(settings) => crate::exec::Policy::for_agent(&settings, Some(&state.data_dir)),
+                Err(e) => return self.update(step, "failed", Some(&e.to_string()), Some("Execution settings could not be read")),
+            }
         };
         let run = jobs::RunSpec { command: &spec.command, cwd: worktree, policy: &policy };
         let exec = jobs::run_command(&run, &mut self.cancel, |chunk| {

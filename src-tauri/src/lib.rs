@@ -53,6 +53,18 @@ impl AppState {
     }
 }
 
+/// Recovery treats persisted running work as abandoned, so ownership must be
+/// established before opening the database or touching any process records.
+fn open_profile(dir: &std::path::Path) -> error::Result<(platform::dirs::ProfileLock, db::Db)> {
+    let ownership = platform::dirs::ProfileLock::acquire(dir)?;
+    let db = db::Db::open(&dir.join("nexus.db"))?;
+    tasks::recover_interrupted(&db)?;
+    agents::recover_interrupted(&db)?;
+    terminal::recover_interrupted(&db, dir)?;
+    lab::recover_interrupted(&db)?;
+    Ok((ownership, db))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -62,8 +74,8 @@ pub fn run() {
         .setup(|app| {
             platform::env::warm_up();
             let dir = platform::dirs::data_dir(app.handle())?;
-            let db = match db::Db::open(&dir.join("nexus.db")) {
-                Ok(db) => db,
+            let (ownership, db) = match open_profile(&dir) {
+                Ok(profile) => profile,
                 Err(e) => {
                     // Without this the app would quit with the reason only on stderr.
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -71,10 +83,7 @@ pub fn run() {
                     return Err(e.into());
                 }
             };
-            tasks::recover_interrupted(&db)?;
-            agents::recover_interrupted(&db)?;
-            terminal::recover_interrupted(&db, &dir)?;
-            lab::recover_interrupted(&db)?;
+            app.manage(ownership);
             lab::runtime::reap_leftovers(&dir);
             // Commands a previous run could not stop (it crashed or was killed) are stopped now.
             jobs::init(&dir);
@@ -155,6 +164,7 @@ pub fn run() {
             agents::agent_decide,
             agents::agent_pause,
             agents::agent_resume,
+            agents::agent_rebind,
             agents::agent_cancel,
             agents::delete_agent_run,
             agents::agent_diff,
@@ -239,6 +249,7 @@ pub fn run() {
             tasks::set_task_timeout,
             tasks::approve_step,
             tasks::reset_task,
+            tasks::relink_task,
             activity::list_activity,
             activity::clear_activity,
             activity::get_stats,
@@ -256,4 +267,28 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_open_cannot_recover_a_live_profiles_tasks() {
+        let dir = std::env::temp_dir().join(format!("nexus-profile-{}", db::new_id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (ownership, db) = open_profile(&dir).unwrap();
+        db.conn().execute_batch("INSERT INTO tasks(id,title,status,created_at,updated_at) VALUES('t','live','running','','');").unwrap();
+        let error = open_profile(&dir).err().expect("the second open must fail");
+        assert!(error.to_string().contains("Another NEXUS instance"));
+        let status = |db: &db::Db| db.conn().query_row("SELECT status FROM tasks WHERE id='t'", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(status(&db), "running");
+        drop(db);
+        drop(ownership);
+        let (ownership, db) = open_profile(&dir).unwrap();
+        assert_eq!(status(&db), "cancelled");
+        drop(db);
+        drop(ownership);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

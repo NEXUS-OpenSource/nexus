@@ -22,6 +22,7 @@ pub struct Task {
     id: String,
     project_id: Option<String>,
     project_name: Option<String>,
+    removed_project: Option<String>,
     title: String,
     description: String,
     status: String,
@@ -86,7 +87,7 @@ pub fn risk_of(command: &str) -> &'static str {
 const TASK_SELECT: &str = "SELECT t.id, t.project_id, p.name, t.title, t.description, t.status, t.created_at, t.updated_at,
     (SELECT COUNT(*) FROM task_steps s WHERE s.task_id = t.id),
     (SELECT COUNT(*) FROM task_steps s WHERE s.task_id = t.id AND s.status IN ('completed','skipped')),
-    t.timeout_secs
+    t.timeout_secs, t.removed_project
     FROM tasks t LEFT JOIN projects p ON p.id = t.project_id";
 
 fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
@@ -102,6 +103,7 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         step_count: r.get(8)?,
         steps_done: r.get(9)?,
         timeout_secs: r.get(10)?,
+        removed_project: r.get(11)?,
     })
 }
 
@@ -141,23 +143,55 @@ fn set_task_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
 }
 
 fn insert_step(conn: &Connection, task_id: &str, title: &str, command: Option<&str>) -> Result<()> {
+    if title.trim().is_empty() {
+        return Err("A step needs a title".into());
+    }
     let command = command.map(str::trim).filter(|c| !c.is_empty());
     let pos: i64 = conn.query_row("SELECT COALESCE(MAX(position), 0) + 1 FROM task_steps WHERE task_id = ?1", [task_id], |r| r.get(0))?;
     conn.execute(
         "INSERT INTO task_steps (id, task_id, position, title, kind, command, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
         params![db::new_id(), task_id, pos, title.trim(), if command.is_some() { "command" } else { "manual" }, command],
     )?;
+    conn.execute(
+        "UPDATE tasks SET status = 'pending', updated_at = ?1 WHERE id = ?2 AND status = 'completed'",
+        params![db::now(), task_id],
+    )?;
     Ok(())
 }
 
 /// Tasks left mid-run when the app last closed can no longer be running; mark them so.
 pub fn recover_interrupted(db: &db::Db) -> Result<()> {
-    let conn = db.conn();
-    conn.execute(
-        "UPDATE task_steps SET status = 'cancelled', finished_at = ?1 WHERE status IN ('running', 'awaiting_approval')",
-        [db::now()],
+    let mut conn = db.conn();
+    let tx = conn.transaction()?;
+    let now = db::now();
+    // Inspect the original step states before closing them. Old versions could write
+    // an active step and crash before updating the parent.
+    tx.execute(
+        "WITH counts AS (
+             SELECT task_id, COUNT(*) AS total,
+                    SUM(status IN ('running','awaiting_approval')) AS active,
+                    SUM(status IN ('completed','skipped')) AS done,
+                    SUM(status = 'failed') AS failed,
+                    SUM(status = 'cancelled') AS cancelled,
+                    SUM(status = 'pending') AS pending
+             FROM task_steps GROUP BY task_id
+         ), recovered AS (
+             SELECT t.id, CASE
+                 WHEN c.active > 0 THEN 'cancelled'
+                 WHEN t.status IN ('running','awaiting_approval','completed') AND c.failed > 0 THEN 'failed'
+                 WHEN t.status IN ('running','awaiting_approval','completed') AND c.cancelled > 0 THEN 'cancelled'
+                 WHEN t.status IN ('running','awaiting_approval','pending') AND c.done = c.total THEN 'completed'
+                 WHEN t.status IN ('running','awaiting_approval') THEN 'cancelled'
+                 WHEN t.status = 'completed' AND c.pending > 0 THEN 'pending'
+                 ELSE t.status END AS status
+             FROM tasks t LEFT JOIN counts c ON c.task_id = t.id
+         )
+         UPDATE tasks SET status = r.status, updated_at = ?1 FROM recovered r
+         WHERE tasks.id = r.id AND tasks.status != r.status",
+        [&now],
     )?;
-    conn.execute("UPDATE tasks SET status = 'cancelled' WHERE status IN ('running', 'awaiting_approval')", [])?;
+    tx.execute("UPDATE task_steps SET status = 'cancelled', finished_at = ?1 WHERE status IN ('running', 'awaiting_approval')", [&now])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -195,47 +229,70 @@ pub fn create_task(state: State<'_, AppState>, title: String, description: Strin
     load_task(&conn, &id)
 }
 
-fn ensure_idle(state: &AppState, task_id: &str) -> Result<()> {
-    if state.engine.runs.lock().unwrap_or_else(|e| e.into_inner()).contains_key(task_id) {
+/// Serialize structural edits with run registration. Always acquire the run registry
+/// before the database. Drop both locks before any asynchronous work.
+fn edit_idle_task<T>(state: &AppState, id: &str, edit: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let runs = state.engine.runs.lock().unwrap_or_else(|e| e.into_inner());
+    if runs.contains_key(id) {
         return Err("Cancel the running task first".into());
     }
-    Ok(())
+    let mut conn = state.db.conn();
+    let tx = conn.transaction()?;
+    load_task(&tx, id)?;
+    let result = edit(&tx)?;
+    tx.commit()?;
+    Ok(result)
 }
 
 #[tauri::command]
 pub fn delete_task(state: State<'_, AppState>, id: String) -> Result<()> {
-    ensure_idle(&state, &id)?;
-    state.db.conn().execute("DELETE FROM tasks WHERE id = ?1", [&id])?;
-    Ok(())
+    edit_idle_task(&state, &id, |conn| {
+        conn.execute("DELETE FROM tasks WHERE id = ?1", [&id])?;
+        Ok(())
+    })
 }
 
 #[tauri::command]
 pub fn add_step(state: State<'_, AppState>, task_id: String, title: String, command: Option<String>) -> Result<()> {
-    if title.trim().is_empty() {
-        return Err("A step needs a title".into());
-    }
-    let conn = state.db.conn();
-    load_task(&conn, &task_id)?;
-    insert_step(&conn, &task_id, &title, command.as_deref())
+    edit_idle_task(&state, &task_id, |conn| insert_step(conn, &task_id, &title, command.as_deref()))
 }
 
 #[tauri::command]
 pub fn delete_step(state: State<'_, AppState>, task_id: String, step_id: String) -> Result<()> {
-    ensure_idle(&state, &task_id)?;
-    state.db.conn().execute("DELETE FROM task_steps WHERE id = ?1 AND task_id = ?2", params![step_id, task_id])?;
-    Ok(())
+    edit_idle_task(&state, &task_id, |conn| {
+        if conn.execute("DELETE FROM task_steps WHERE id = ?1 AND task_id = ?2", params![step_id, task_id])? == 0 {
+            return Err("Step not found in this task".into());
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
 pub fn reset_task(state: State<'_, AppState>, id: String) -> Result<()> {
-    ensure_idle(&state, &id)?;
-    let conn = state.db.conn();
-    conn.execute(
-        "UPDATE task_steps SET status = 'pending', output = '', exit_code = NULL, started_at = NULL, finished_at = NULL
-         WHERE task_id = ?1",
-        [&id],
-    )?;
-    set_task_status(&conn, &id, "pending")
+    edit_idle_task(&state, &id, |conn| {
+        conn.execute(
+            "UPDATE task_steps SET status = 'pending', output = '', exit_code = NULL, started_at = NULL, finished_at = NULL
+             WHERE task_id = ?1",
+            [&id],
+        )?;
+        set_task_status(conn, &id, "pending")
+    })
+}
+
+#[tauri::command]
+pub fn relink_task(state: State<'_, AppState>, id: String, project_id: String) -> Result<()> {
+    crate::projects::project_root(&state, &project_id)?;
+    edit_idle_task(&state, &id, |conn| {
+        let changed = conn.execute(
+            "UPDATE tasks SET project_id=?1, removed_project=NULL, updated_at=?2
+             WHERE id=?3 AND project_id IS NULL AND removed_project IS NOT NULL",
+            params![project_id, db::now(), id],
+        )?;
+        if changed == 0 {
+            return Err("This task does not need a replacement project".into());
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------- step generation
@@ -246,6 +303,7 @@ fn command_dir(conn: &Connection, task: &Task) -> std::result::Result<PathBuf, S
     match &task.project_id {
         Some(_) => project_dir(conn, task)
             .ok_or_else(|| "The project folder for this task no longer exists, so the command was not run.".to_string()),
+        None if task.removed_project.is_some() => Err("This task’s project was removed. Link a project before running commands.".into()),
         None => crate::platform::paths::home().filter(|h| h.is_dir()).ok_or_else(|| "No home folder to run the command in.".to_string()),
     }
 }
@@ -274,8 +332,9 @@ pub fn suggested_for(dir: &Path) -> Vec<(String, Option<String>)> {
         } else {
             "npm"
         };
-        let scripts: Vec<String> = std::fs::read_to_string(dir.join("package.json"))
+        let scripts: Vec<String> = crate::platform::project_files::ProjectFiles::new(dir)
             .ok()
+            .and_then(|reader| reader.text(Path::new("package.json"), crate::projects::MAX_TEXT_BYTES))
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v.get("scripts").and_then(|s| s.as_object()).map(|m| m.keys().cloned().collect()))
             .unwrap_or_default();
@@ -314,14 +373,18 @@ pub fn suggested_for(dir: &Path) -> Vec<(String, Option<String>)> {
 
 #[tauri::command]
 pub fn suggest_steps(state: State<'_, AppState>, task_id: String) -> Result<usize> {
-    let conn = state.db.conn();
-    let task = load_task(&conn, &task_id)?;
-    let dir = project_dir(&conn, &task).ok_or("Link this task to a project to get suggested steps")?;
+    let dir = {
+        let conn = state.db.conn();
+        let task = load_task(&conn, &task_id)?;
+        project_dir(&conn, &task).ok_or("Link this task to a project to get suggested steps")?
+    };
     let steps = suggested_for(&dir);
-    for (title, command) in &steps {
-        insert_step(&conn, &task_id, title, command.as_deref())?;
-    }
-    Ok(steps.len())
+    edit_idle_task(&state, &task_id, |conn| {
+        for (title, command) in &steps {
+            insert_step(conn, &task_id, title, command.as_deref())?;
+        }
+        Ok(steps.len())
+    })
 }
 
 #[derive(Deserialize)]
@@ -342,7 +405,14 @@ fn parse_plan(reply: &str) -> Result<Vec<PlannedStep>> {
 }
 
 #[tauri::command]
-pub async fn plan_with_ai(state: State<'_, AppState>, task_id: String, provider_id: String, model: Option<String>) -> Result<usize> {
+pub async fn plan_with_ai(
+    state: State<'_, AppState>,
+    task_id: String,
+    provider_id: String,
+    model: Option<String>,
+    approved_endpoint: Option<String>,
+) -> Result<usize> {
+    let provider = ai::provider_at_approved_endpoint(&state, &provider_id, approved_endpoint.as_deref())?;
     let (task, context) = {
         let conn = state.db.conn();
         let task = load_task(&conn, &task_id)?;
@@ -363,29 +433,21 @@ pub async fn plan_with_ai(state: State<'_, AppState>, task_id: String, provider_
          Prefer 3 to 8 steps. Never include destructive commands."
     );
     let prompt = format!("Project: {context}\n\nTask: {}\n\nDetails: {}", task.title, task.description);
-    let reply = ai::complete(&state, &provider_id, model, Some(system), vec![ChatMessage { role: "user".into(), content: prompt }]).await?;
+    let reply = ai::complete_at(&state, provider, model, Some(system), vec![ChatMessage { role: "user".into(), content: prompt }]).await?;
     let plan = parse_plan(&reply.content)?;
-    let conn = state.db.conn();
-    for s in &plan {
-        insert_step(&conn, &task_id, &s.title, s.command.as_deref())?;
-    }
-    activity::log(&conn, "ai", &format!("AI planned {} steps for “{}”", plan.len(), task.title), task.project_id.as_deref());
-    Ok(plan.len())
+    edit_idle_task(&state, &task_id, |conn| {
+        for s in &plan {
+            insert_step(conn, &task_id, &s.title, s.command.as_deref())?;
+        }
+        activity::log(conn, "ai", &format!("AI planned {} steps for “{}”", plan.len(), task.title), task.project_id.as_deref());
+        Ok(plan.len())
+    })
 }
 
 // ---------------------------------------------------------------- execution
 
 #[tauri::command]
 pub fn run_task<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: String) -> Result<()> {
-    {
-        let conn = state.db.conn();
-        load_task(&conn, &id)?;
-        let pending: i64 =
-            conn.query_row("SELECT COUNT(*) FROM task_steps WHERE task_id = ?1 AND status = 'pending'", [&id], |r| r.get(0))?;
-        if pending == 0 {
-            return Err("No pending steps. Add steps or reset the task.".into());
-        }
-    }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (approve_tx, approve_rx) = mpsc::unbounded_channel();
     {
@@ -393,7 +455,16 @@ pub fn run_task<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: S
         if runs.contains_key(&id) {
             return Err("This task is already running".into());
         }
-        let limit = crate::exec::load(&state.db.conn()).max_running_tasks as usize;
+        {
+            let conn = state.db.conn();
+            load_task(&conn, &id)?;
+            let pending: i64 =
+                conn.query_row("SELECT COUNT(*) FROM task_steps WHERE task_id = ?1 AND status = 'pending'", [&id], |r| r.get(0))?;
+            if pending == 0 {
+                return Err("No pending steps. Add steps or reset the task.".into());
+            }
+        }
+        let limit = crate::exec::load(&state.db.conn())?.max_running_tasks as usize;
         if runs.len() >= limit {
             return Err(AppError::Msg(format!(
                 "{limit} tasks are already running (Settings → Execution). Wait for one to finish or cancel it."
@@ -404,7 +475,7 @@ pub fn run_task<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: S
     tauri::async_runtime::spawn(async move {
         let outcome = run_loop(&app, &id, cancel_rx, approve_rx).await;
         let state = app.state::<AppState>();
-        state.engine.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+
         let status = match outcome {
             Ok(s) => s,
             Err(e) => {
@@ -413,11 +484,13 @@ pub fn run_task<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, id: S
             }
         };
         {
+            let mut runs = state.engine.runs.lock().unwrap_or_else(|e| e.into_inner());
             let conn = state.db.conn();
             let _ = set_task_status(&conn, &id, status);
             if let Ok(task) = load_task(&conn, &id) {
                 activity::log(&conn, "task", &format!("Task “{}” {status}", task.title), task.project_id.as_deref());
             }
+            runs.remove(&id);
         }
         let _ = app.emit(EVENT_CHANGED, &id);
     });
@@ -491,8 +564,8 @@ async fn run_loop<R: Runtime>(
     };
     loop {
         // Next pending step, flagged as waiting for the user.
-        let (step, cwd) = {
-            let conn = state.db.conn();
+        let step = {
+            let mut conn = state.db.conn();
             let next = conn
                 .query_row(
                     &format!("SELECT {STEP_COLS} FROM task_steps WHERE task_id = ?1 AND status = 'pending' ORDER BY position LIMIT 1"),
@@ -500,11 +573,25 @@ async fn run_loop<R: Runtime>(
                     row_to_step,
                 )
                 .optional()?;
-            let Some(step) = next else { return Ok("completed") };
-            conn.execute("UPDATE task_steps SET status = 'awaiting_approval' WHERE id = ?1", [&step.id])?;
-            set_task_status(&conn, task_id, "awaiting_approval")?;
-            let cwd = command_dir(&conn, &load_task(&conn, task_id)?);
-            (step, cwd)
+            let Some(step) = next else {
+                // Continue can finish the remaining steps of a failed or cancelled run.
+                // Earlier failures remain part of the result until the developer resets it.
+                let outcome = conn.query_row(
+                    "SELECT MAX(status='failed'), MAX(status='cancelled') FROM task_steps WHERE task_id=?1",
+                    [task_id],
+                    |row| Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, Option<bool>>(1)?)),
+                )?;
+                return Ok(match outcome {
+                    (Some(true), _) => "failed",
+                    (_, Some(true)) => "cancelled",
+                    _ => "completed",
+                });
+            };
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE task_steps SET status = 'awaiting_approval' WHERE id = ?1", [&step.id])?;
+            set_task_status(&tx, task_id, "awaiting_approval")?;
+            tx.commit()?;
+            step
         };
         // Only after the database lock is released: the notification asks the main thread
         // whether the window is focused and waits for it, while the main thread may be waiting
@@ -537,16 +624,22 @@ async fn run_loop<R: Runtime>(
         };
 
         {
-            let conn = state.db.conn();
-            conn.execute(
+            let mut conn = state.db.conn();
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE task_steps SET status = 'running', started_at = ?1, output = '' WHERE id = ?2",
                 params![db::now(), step.id],
             )?;
-            set_task_status(&conn, task_id, "running")?;
-            activity::log(&conn, "command", &format!("Ran `{command}`"), None);
+            set_task_status(&tx, task_id, "running")?;
+            activity::log(&tx, "command", "Approved task command", None);
+            tx.commit()?;
         }
         changed();
 
+        let cwd = {
+            let conn = state.db.conn();
+            command_dir(&conn, &load_task(&conn, task_id)?)
+        };
         let cwd = match cwd {
             Ok(dir) => dir,
             Err(why) => {
@@ -557,7 +650,13 @@ async fn run_loop<R: Runtime>(
         let policy = {
             let conn = state.db.conn();
             let task = load_task(&conn, task_id)?;
-            crate::exec::Policy::for_task(&crate::exec::load(&conn), task.timeout_secs.map(|s| s as u64), Some(&state.data_dir))
+            match crate::exec::load(&conn) {
+                Ok(settings) => crate::exec::Policy::for_task(&settings, task.timeout_secs.map(|s| s as u64), Some(&state.data_dir)),
+                Err(error) => {
+                    finish_step(&conn, &step.id, "failed", Some(&error.to_string()), None)?;
+                    return Ok("failed");
+                }
+            }
         };
         let result = execute(app, task_id, &step.id, command, &cwd, &policy, &mut cancel).await;
         let conn = state.db.conn();
@@ -668,6 +767,118 @@ mod tests {
         assert_eq!(steps[1].status, "pending");
         assert_eq!(load_task(&conn, "t").unwrap().status, "cancelled");
     }
+    #[test]
+    fn interrupted_reset_preserves_previous_result() {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(AppState::for_tests());
+        let state = || app.state::<AppState>();
+        let task = create_task(state(), "release".into(), "keep".into(), None).unwrap();
+        add_step(state(), task.id.clone(), "verify".into(), Some("echo done".into())).unwrap();
+        state()
+            .db
+            .conn()
+            .execute_batch(
+                "UPDATE task_steps SET status='completed', output='evidence', started_at='start', finished_at='finish', exit_code=0;
+             UPDATE tasks SET status='completed';
+             CREATE TEMP TRIGGER fail_parent BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            )
+            .unwrap();
+        let snapshot = || serde_json::to_value(get_task(state(), task.id.clone()).unwrap()).unwrap();
+        let before = snapshot();
+        assert!(reset_task(state(), task.id.clone()).is_err());
+        assert_eq!(snapshot(), before);
+        state().db.conn().execute_batch("DROP TRIGGER fail_parent").unwrap();
+        reset_task(state(), task.id.clone()).unwrap();
+        let after = snapshot();
+        assert_eq!(after["task"]["steps_done"], 0);
+        assert_eq!(after["task"]["description"], "keep");
+        assert_eq!(after["steps"][0]["id"], before["steps"][0]["id"]);
+        assert_eq!(after["steps"][0]["output"], "");
+        assert!(after["steps"][0]["finished_at"].is_null());
+        assert!(after["steps"][0]["exit_code"].is_null());
+        assert!(reset_task(state(), "missing".into()).is_err());
+    }
+
+    #[test]
+    fn restart_recovery_rolls_back_then_reconciles_once() {
+        let db = db::Db::in_memory().unwrap();
+        {
+            let conn = db.conn();
+            conn.execute_batch(
+                "INSERT INTO tasks (id,title,status,created_at,updated_at) VALUES ('t','test','pending','start','old');
+                 INSERT INTO task_steps (id,task_id,position,title,kind,status,output)
+                    VALUES ('a','t',1,'verify','command','running','partial'), ('b','t',2,'next','manual','pending','');
+                 CREATE TEMP TRIGGER fail_step BEFORE UPDATE ON task_steps BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(recover_interrupted(&db).is_err());
+        {
+            let conn = db.conn();
+            assert_eq!(load_task(&conn, "t").unwrap().status, "pending");
+            assert_eq!(load_steps(&conn, "t").unwrap()[0].status, "running");
+            conn.execute_batch("DROP TRIGGER fail_step").unwrap();
+        }
+        recover_interrupted(&db).unwrap();
+        {
+            let conn = db.conn();
+            let task = load_task(&conn, "t").unwrap();
+            let steps = load_steps(&conn, "t").unwrap();
+            assert_eq!(task.status, "cancelled");
+            assert_eq!(steps[0].finished_at.as_ref(), Some(&task.updated_at));
+            assert_eq!(steps[0].output, "partial");
+            assert_eq!(steps[1].status, "pending");
+            conn.execute_batch("CREATE TEMP TRIGGER no_repeat BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'repeated recovery'); END;")
+                .unwrap();
+        }
+        recover_interrupted(&db).unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_project_preserves_the_task_without_redirecting_commands_home() {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(AppState::for_tests());
+        let state = || app.state::<AppState>();
+        let dir = crate::projects::tests::temp_project(&[("source", "keep")]);
+        state().db.conn().execute("INSERT INTO projects(id,name,path,added_at) VALUES ('p','old',?1,'')", [dir.to_string_lossy()]).unwrap();
+        let task = create_task(state(), "verify".into(), String::new(), Some("p".into())).unwrap();
+        add_step(state(), task.id.clone(), "verify".into(), Some("echo test".into())).unwrap();
+        crate::projects::remove(&state(), "p").unwrap();
+        let detached = get_task(state(), task.id.clone()).unwrap();
+        assert_eq!(detached.task.removed_project.as_deref(), Some("old"));
+        assert!(command_dir(&state().db.conn(), &detached.task).is_err());
+        let standalone = create_task(state(), "standalone".into(), String::new(), None).unwrap();
+        assert_eq!(command_dir(&state().db.conn(), &standalone).ok(), crate::platform::paths::home().filter(|d| d.is_dir()));
+        state().db.conn().execute("INSERT INTO projects(id,name,path,added_at) VALUES ('q','new',?1,'')", [dir.to_string_lossy()]).unwrap();
+        relink_task(state(), task.id.clone(), "q".into()).unwrap();
+        let linked = get_task(state(), task.id).unwrap();
+        assert_eq!(command_dir(&state().db.conn(), &linked.task).unwrap(), dir);
+        assert_eq!(linked.steps[0].id, detached.steps[0].id);
+        assert!(relink_task(state(), standalone.id, "q".into()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suggested_steps_are_committed_as_one_plan() {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        app.manage(AppState::for_tests());
+        let state = || app.state::<AppState>();
+        let dir = crate::projects::tests::temp_project(&[("Cargo.toml", "")]);
+        state()
+            .db
+            .conn()
+            .execute("INSERT INTO projects (id,name,path,added_at) VALUES ('p','test',?1,'')", [dir.to_string_lossy()])
+            .unwrap();
+        let task = create_task(state(), "test".into(), String::new(), Some("p".into())).unwrap();
+        state().db.conn().execute_batch("CREATE TEMP TRIGGER fail_second BEFORE INSERT ON task_steps WHEN NEW.position=2 BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(suggest_steps(state(), task.id.clone()).is_err());
+        assert!(get_task(state(), task.id.clone()).unwrap().steps.is_empty());
+        state().db.conn().execute_batch("DROP TRIGGER fail_second").unwrap();
+        assert_eq!(suggest_steps(state(), task.id.clone()).unwrap(), 3);
+        assert_eq!(get_task(state(), task.id).unwrap().steps.len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// End-to-end run against a mock Tauri app: approval gate, real command execution, skip and cancel.
     #[test]
     fn runs_approves_skips_and_cancels() {
@@ -699,6 +910,9 @@ mod tests {
 
         run_task(handle.clone(), state(), task.id.clone()).unwrap();
         assert!(run_task(handle.clone(), state(), task.id.clone()).is_err(), "double run must be refused");
+
+        assert!(reset_task(state(), task.id.clone()).is_err(), "reset cannot race a registered run");
+        assert!(add_step(state(), task.id.clone(), "late".into(), None).is_err());
 
         // Nothing executes before approval.
         let d = wait_for(0, "awaiting_approval");

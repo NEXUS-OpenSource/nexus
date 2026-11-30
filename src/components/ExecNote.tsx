@@ -2,6 +2,7 @@
 // this machine, and its time limit. Trusted is never described as a sandbox.
 import { ShieldCheck, ShieldOff } from "lucide-react";
 import { useEffect, useState } from "react";
+import { errorText } from "../lib/util";
 import { api, type ExecCapabilities, type ExecSettings } from "../lib/api";
 
 type Loaded = { settings: ExecSettings; caps: ExecCapabilities };
@@ -30,9 +31,22 @@ const LABEL = { trusted: "Trusted", restricted: "Restricted", isolated: "Isolate
 
 export function ExecNote({ kind, timeoutSecs }: { kind: "task" | "agent"; timeoutSecs?: number | null }) {
   const [data, setData] = useState<Loaded>();
+  const [error, setError] = useState<string>();
   useEffect(() => {
     let live = true;
-    const refresh = () => void load().then((d) => live && setData(d)).catch(() => undefined);
+    let generation = 0;
+    const refresh = () => {
+      const current = ++generation;
+      setData(undefined);
+      setError(undefined);
+      const request = load();
+      void request.then((d) => {
+        if (live && current === generation) setData(d);
+      }).catch((e) => {
+        if (cache === request) cache = null;
+        if (live && current === generation) setError(errorText(e));
+      });
+    };
     refresh();
     listeners.add(refresh);
     return () => {
@@ -40,10 +54,12 @@ export function ExecNote({ kind, timeoutSecs }: { kind: "task" | "agent"; timeou
       listeners.delete(refresh);
     };
   }, []);
+  if (error) return <span role="alert" className="text-2xs text-warn">{error}</span>;
   if (!data) return null;
   const level = kind === "task" ? data.settings.task_level : data.settings.agent_level;
   const limit = timeoutSecs ?? (kind === "task" ? data.settings.task_timeout_secs : data.settings.agent_timeout_secs);
   const info = data.caps.levels.find((l) => l.level === level);
+  if (!info?.available) return <span role="status" className="text-2xs text-warn">{LABEL[level]} execution is unavailable. Review Settings → Execution.</span>;
   const sandboxed = level !== "trusted";
   const Icon = sandboxed ? ShieldCheck : ShieldOff;
   return (

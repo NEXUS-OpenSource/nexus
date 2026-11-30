@@ -25,6 +25,7 @@ pub mod notify;
 pub mod paths;
 pub mod process;
 pub mod programs;
+pub mod project_files;
 pub mod secrets;
 pub mod shell;
 

@@ -68,7 +68,7 @@ fn awkward_projects_are_handled() {
     let started = Instant::now();
     let analysis = analyze(&root);
     assert!(analysis.file_count >= 8, "{}", analysis.file_count);
-    let index = build_index(&root, |_, _| {});
+    let index = build_index(&root, |_, _| {}).unwrap();
     let indexed: Vec<&str> = index.files.iter().map(|(p, _, _)| p.as_str()).collect();
     assert!(indexed.iter().any(|p| p.ends_with("deep.rs")), "deeply nested file indexed");
     assert!(indexed.iter().any(|p| p.contains("文件 ünï 😀")), "unicode name indexed: {indexed:?}");
@@ -87,7 +87,13 @@ fn awkward_projects_are_handled() {
     // Search reads files up to 64 MB (more than the 1.5 MB preview limit), so the large file is
     // searched, line by line, rather than skipped.
     assert!(search(&root, "filler line for size")["matches"].as_array().unwrap().len() > 100);
-    assert!(crate::projects::read_text(&root.join("assets/blob.bin")).is_none(), "binary is not read as text");
+    assert!(
+        crate::platform::project_files::ProjectFiles::new(&root)
+            .unwrap()
+            .text(Path::new("assets/blob.bin"), crate::projects::MAX_TEXT_BYTES)
+            .is_none(),
+        "binary is not read as text"
+    );
     assert!(started.elapsed().as_secs() < 30);
 
     fs::set_permissions(root.join("locked/private.rs"), fs::Permissions::from_mode(0o644)).unwrap();
@@ -174,7 +180,7 @@ fn load_baseline() {
     time("analyse project", &mut || analysis = Some(analyze(&root)));
     assert_eq!(analysis.unwrap().file_count as usize, files, "node_modules skipped");
     let mut index = None;
-    time("build code index", &mut || index = Some(build_index(&root, |_, _| {})));
+    time("build code index", &mut || index = Some(build_index(&root, |_, _| {}).unwrap()));
     let index = index.unwrap();
     let db = crate::db::Db::in_memory().unwrap();
     db.conn().execute("INSERT INTO projects (id, name, path, added_at) VALUES ('p', 'P', ?1, 'x')", [root.to_string_lossy()]).unwrap();
