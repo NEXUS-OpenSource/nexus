@@ -407,6 +407,46 @@ function StepCard({ step, steps, run, live, ws, act, showChanges }: {
 
 // ------------------------------------------------------------------ run detail
 
+/** Explicitly move a stopped task to a connection's current settings. Never automatic. */
+function ChangeConnection({ run, onDone }: { run: AgentRun; onDone: () => void }) {
+  const providers = useAsync(api.listProviders, []);
+  const [choice, setChoice] = useState(run.provider_id);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const list = (providers.data ?? []).filter((p) => p.enabled);
+  const picked = list.find((p) => p.id === choice) ?? list[0];
+  if (!picked) return <span className="text-xs text-warn">No enabled connection. Add one in Model Lab → Providers.</span>;
+  const remote = !picked.local;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-warn/30 bg-warn/5 px-3 py-2 text-xs" data-testid="change-connection">
+      <span className="text-dim">Continue this task with</span>
+      <Select aria-label="Connection for this task" className="h-7! w-48!" value={picked.id} onChange={(e) => setChoice(e.target.value)}>
+        {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </Select>
+      <span className="font-mono text-faint">{picked.base_url}</span>
+      <Button
+        size="sm"
+        busy={busy}
+        onClick={async () => {
+          setBusy(true);
+          setError(undefined);
+          try {
+            await api.agentRebind(run.id, picked.id, picked.id === run.provider_id ? run.model : null, remote);
+            onDone();
+          } catch (e) {
+            setError(errorText(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {remote ? "Send code to this remote connection and use it" : "Use this connection"}
+      </Button>
+      {error && <span className="text-danger">{error}</span>}
+    </div>
+  );
+}
+
 function RunView({ id, ws, onDeleted, onChanged }: { id: string; ws: Workspace; onDeleted: () => void; onChanged: () => void }) {
   const [detail, setDetail] = useState<AgentRunDetail>();
   const [diff, setDiff] = useState<AgentDiff>();
@@ -468,11 +508,17 @@ function RunView({ id, ws, onDeleted, onChanged }: { id: string; ws: Workspace; 
         </div>
         <div className="mt-1 flex flex-wrap gap-x-3 text-xs text-dim">
           <span>{run.project_name ?? "project removed"}</span>
-          <span className="font-mono">{run.provider_name ?? "connection removed"}{run.model ? ` · ${run.model}` : ""}</span>
+          <span className="font-mono" title={run.endpoint_url ? `Pinned to ${run.endpoint_url} (${run.endpoint_kind})` : undefined}>
+            {run.provider_name ?? "connection removed"}{run.model ? ` · ${run.model}` : ""}
+          </span>
+          {run.endpoint_changed && <span className="text-warn">connection changed since this task started</span>}
           <span>started {timeAgo(run.created_at)}</span>
           <span className="tabular-nums">{run.finished_at ? `took ${runDuration(run)}` : `running for ${runDuration(run)}`}</span>
           <span>{steps.filter((x) => x.status === "completed").length} of {steps.length} steps done</span>
         </div>
+        {(run.endpoint_changed || (run.endpoint_url === null && run.status === "failed")) && ["failed", "interrupted", "paused", "queued"].includes(run.status) && (
+          <ChangeConnection run={run} onDone={() => { void load(); onChanged(); }} />
+        )}
         {run.outcome.trim() !== run.title.trim() && <p className="selectable mt-2 max-h-16 overflow-auto text-sm leading-relaxed whitespace-pre-wrap text-dim">{run.outcome}</p>}
       </header>
       <Tabs

@@ -29,7 +29,7 @@ pub struct Provider {
     pub local: bool,
 }
 
-pub const KINDS: [&str; 4] = ["ollama", "llamacpp", "openai", "anthropic"];
+pub const KINDS: [&str; 6] = ["ollama", "llamacpp", "openai", "anthropic", "xai", "gemini"];
 
 #[derive(Deserialize)]
 pub struct ProviderInput {
@@ -131,12 +131,11 @@ fn row_to_provider(r: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
 const COLS: &str = "id, name, kind, base_url, default_model, has_key, enabled";
 
 pub(crate) fn get_provider(state: &AppState, id: &str) -> Result<Provider> {
-    state
-        .db
-        .conn()
-        .query_row(&format!("SELECT {COLS} FROM providers WHERE id = ?1"), [id], row_to_provider)
-        .optional()?
-        .ok_or_else(|| "Provider not found".into())
+    find_provider(&state.db.conn(), id)?.ok_or_else(|| "Provider not found".into())
+}
+
+pub(crate) fn find_provider(conn: &rusqlite::Connection, id: &str) -> Result<Option<Provider>> {
+    Ok(conn.query_row(&format!("SELECT {COLS} FROM providers WHERE id = ?1"), [id], row_to_provider).optional()?)
 }
 
 /// A provider that may be contacted: it exists and is enabled.
@@ -435,9 +434,18 @@ pub(crate) async fn fetch_models(state: &AppState, p: &Provider) -> Result<Vec<M
             let v = send_json_within(get(format!("{}/v1/models?limit=100", p.base_url))?, PROBE_TIMEOUT).await?;
             Ok(parse_model_list(&v))
         }
-        _ => {
+        kind => {
             let v = send_json_within(get(format!("{}/models", openai_base(p)))?, PROBE_TIMEOUT).await?;
-            Ok(parse_model_list(&v))
+            let mut models = parse_model_list(&v);
+            if kind == "gemini" {
+                // Gemini lists "models/<name>"; chat requests take the bare name.
+                for m in &mut models {
+                    if let Some(bare) = m.id.strip_prefix("models/") {
+                        m.id = bare.to_string();
+                    }
+                }
+            }
+            Ok(models)
         }
     }
 }
@@ -498,8 +506,9 @@ pub(crate) async fn test_connection(state: &AppState, p: &Provider) -> Connectio
             let what = match p.kind.as_str() {
                 "ollama" => format!("Ollama{}", version.as_deref().map(|v| format!(" {v}")).unwrap_or_default()),
                 "llamacpp" => format!("llama.cpp server{}", ready.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
-                "anthropic" => "Anthropic API".to_string(),
-                _ => "OpenAI-compatible endpoint".to_string(),
+                kind => {
+                    crate::lab::kind_info(kind).map(|k| format!("{} API", k.label)).unwrap_or_else(|| "OpenAI-compatible endpoint".into())
+                }
             };
             ConnectionTest {
                 ok: true,
@@ -565,6 +574,15 @@ pub struct ChatResponse {
     pub duration_ms: u64,
 }
 
+/// Remote consent applies to the endpoint displayed alongside the checkbox.
+pub(crate) fn provider_at_approved_endpoint(state: &AppState, id: &str, approved_endpoint: Option<&str>) -> Result<Provider> {
+    let p = provider_for_project_data(state, id, approved_endpoint.is_some())?;
+    if !p.local && approved_endpoint != Some(p.base_url.as_str()) {
+        return Err("The provider address changed. Review its address before sending project or task data.".into());
+    }
+    Ok(p)
+}
+
 /// Run one chat completion against a provider and record token usage.
 pub async fn complete(
     state: &AppState,
@@ -574,6 +592,17 @@ pub async fn complete(
     messages: Vec<ChatMessage>,
 ) -> Result<ChatResponse> {
     let p = usable_provider(state, provider_id)?;
+    complete_at(state, p, model, system, messages).await
+}
+
+/// Dispatch to the connection whose destination was checked by the caller.
+pub(crate) async fn complete_at(
+    state: &AppState,
+    p: Provider,
+    model: Option<String>,
+    system: Option<String>,
+    messages: Vec<ChatMessage>,
+) -> Result<ChatResponse> {
     let model = model.filter(|m| !m.trim().is_empty()).or_else(|| p.default_model.clone()).ok_or("Choose a model first")?;
     let system = system.filter(|s| !s.trim().is_empty());
     let started = Instant::now();
@@ -631,20 +660,11 @@ pub type ModelFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Re
 
 pub trait ModelClient: Send + Sync {
     fn complete<'a>(&'a self, state: &'a AppState, system: String, user: String) -> ModelFuture<'a>;
-}
 
-/// The real client: a configured provider (Anthropic, OpenAI-compatible or Ollama) and model.
-pub struct ProviderClient {
-    pub provider_id: String,
-    pub model: Option<String>,
-}
-
-impl ModelClient for ProviderClient {
-    fn complete<'a>(&'a self, state: &'a AppState, system: String, user: String) -> ModelFuture<'a> {
-        Box::pin(async move {
-            complete(state, &self.provider_id, self.model.clone(), Some(system), vec![ChatMessage { role: "user".into(), content: user }])
-                .await
-        })
+    /// Checked before every attempt. An error here is final: the caller must not retry, because
+    /// the problem (a changed or removed connection) cannot fix itself.
+    fn verify(&self, _state: &AppState) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -820,6 +840,12 @@ mod tests {
         let refused = provider_for_project_data(&state, "far", false).unwrap_err().to_string();
         assert!(refused.contains("not on this machine") && refused.contains("api.example.invalid"), "{refused}");
         assert!(provider_for_project_data(&state, "far", true).is_ok());
+        assert!(provider_at_approved_endpoint(&state, "near", None).is_ok());
+        assert!(provider_at_approved_endpoint(&state, "far", None).is_err());
+        let approved = provider_at_approved_endpoint(&state, "far", Some("https://api.example.invalid/v1")).unwrap();
+        state.db.conn().execute("UPDATE providers SET base_url = 'https://replacement.invalid' WHERE id = 'far'", []).unwrap();
+        assert!(provider_at_approved_endpoint(&state, "far", Some(&approved.base_url)).is_err());
+        assert_eq!(approved.base_url, "https://api.example.invalid/v1");
         state.db.conn().execute("UPDATE providers SET enabled = 0", []).unwrap();
         assert!(provider_for_project_data(&state, "near", true).unwrap_err().to_string().contains("disabled"));
         let _ = std::fs::remove_dir_all(&state.data_dir);
@@ -970,6 +996,136 @@ mod tests {
         // Usage is recorded for the successful call only.
         let rows: i64 = state.db.conn().query_row("SELECT COUNT(*) FROM ai_usage", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1);
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    // ---------------------------------------------------------------- provider wire tests
+    //
+    // Each kind is exercised against a local server that records exactly what was sent. No
+    // paid credentials are needed; live verification against the real services is separate.
+
+    fn with_provider(kind: &str, base_url: &str, key: Option<&str>) -> (AppState, Provider) {
+        let state = AppState::for_tests();
+        let id = format!("{kind}-{}", db::new_id());
+        state
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO providers (id, name, kind, base_url, has_key, created_at, enabled) VALUES (?1, ?2, ?3, ?4, ?5, '', 1)",
+                params![id, kind, kind, base_url, key.is_some() as i64],
+            )
+            .unwrap();
+        if let Some(k) = key {
+            platform::secrets::set(&id, k).unwrap();
+        }
+        let p = get_provider(&state, &id).unwrap();
+        (state, p)
+    }
+
+    fn openai_reply(text: &str) -> Resp {
+        Resp::json(
+            json!({"choices": [{"message": {"role": "assistant", "content": text}}], "usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn xai_and_gemini_use_their_documented_chat_endpoints_with_a_bearer_key() {
+        for (kind, prefix) in [("xai", "/v1"), ("gemini", "/v1beta/openai")] {
+            let server = serve(|req| match req.path.as_str() {
+                p if p.ends_with("/models") => Resp::json(json!({"data": [{"id": "models/gemini-x"}, {"id": "grok-y"}]})),
+                _ => openai_reply("pong"),
+            })
+            .await;
+            let (state, p) = with_provider(kind, &format!("{}{prefix}", server.url), Some("test-key-123"));
+            let r = complete_at(
+                &state,
+                p.clone(),
+                Some("m1".into()),
+                Some("sys".into()),
+                vec![ChatMessage { role: "user".into(), content: "ping".into() }],
+            )
+            .await
+            .unwrap();
+            assert_eq!((r.content.as_str(), r.input_tokens, r.output_tokens), ("pong", Some(11), Some(7)), "{kind}");
+            let sent = server.last(&format!("{prefix}/chat/completions"));
+            assert_eq!(sent.headers.get("authorization").map(String::as_str), Some("Bearer test-key-123"), "{kind}");
+            assert!(!sent.headers.contains_key("x-api-key"), "{kind} gets no Anthropic header");
+            let body = sent.json();
+            assert_eq!((body["model"].as_str(), body["messages"][0]["role"].as_str()), (Some("m1"), Some("system")), "{kind}");
+
+            let models: Vec<String> = fetch_models(&state, &p).await.unwrap().into_iter().map(|m| m.id).collect();
+            if kind == "gemini" {
+                assert!(models.contains(&"gemini-x".to_string()), "Gemini's models/ prefix is removed: {models:?}");
+            } else {
+                assert!(models.contains(&"models/gemini-x".to_string()), "other kinds keep ids as listed: {models:?}");
+            }
+            let _ = std::fs::remove_dir_all(&state.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_requests_carry_its_own_headers_and_no_bearer_token() {
+        let server = serve(|_| {
+            Resp::json(json!({"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 1}}))
+        })
+        .await;
+        let (state, p) = with_provider("anthropic", &server.url, Some("sk-ant-FAKE-test"));
+        let r = complete_at(&state, p, Some("claude-x".into()), None, vec![ChatMessage { role: "user".into(), content: "q".into() }])
+            .await
+            .unwrap();
+        assert_eq!((r.content.as_str(), r.input_tokens), ("hi", Some(3)));
+        let sent = server.last("/v1/messages");
+        assert_eq!(sent.headers.get("x-api-key").map(String::as_str), Some("sk-ant-FAKE-test"));
+        assert!(sent.headers.contains_key("anthropic-version"));
+        assert!(!sent.headers.contains_key("authorization"));
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    /// Rate limits, bad keys and malformed bodies surface as errors that name the problem and
+    /// never contain the key, for every kind.
+    #[tokio::test]
+    async fn provider_failures_are_reported_without_the_key() {
+        let key = "sk-FAKE-secret-value-999";
+        for kind in ["openai", "xai", "gemini", "anthropic"] {
+            for (status, body, expect) in [
+                (401u16, json!({"error": {"message": format!("Incorrect API key provided: {key}")}}), "401"),
+                (429, json!({"error": {"message": "Rate limit reached"}}), "429"),
+            ] {
+                let reply = body.clone();
+                let server = serve(move |_| Resp::error(status, reply.clone())).await;
+                let (state, p) = with_provider(kind, &server.url, Some(key));
+                let err = complete_at(&state, p, Some("m".into()), None, vec![ChatMessage { role: "user".into(), content: "q".into() }])
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(expect) && !err.contains(key), "{kind} {status}: {err}");
+                let _ = std::fs::remove_dir_all(&state.data_dir);
+            }
+            let server = serve(|_| Resp::bytes(200, "text/html", b"<html>login page</html>".to_vec())).await;
+            let (state, p) = with_provider(kind, &server.url, Some(key));
+            let err = complete_at(&state, p, Some("m".into()), None, vec![ChatMessage { role: "user".into(), content: "q".into() }])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not JSON"), "{kind}: {err}");
+            let _ = std::fs::remove_dir_all(&state.data_dir);
+        }
+    }
+
+    /// A rotated key is used on the very next request; no copy of the old one is kept anywhere.
+    #[tokio::test]
+    async fn a_rotated_key_takes_effect_on_the_next_request() {
+        let server = serve(|_| openai_reply("ok")).await;
+        let (state, p) = with_provider("xai", &format!("{}/v1", server.url), Some("old-key"));
+        let ask = || complete_at(&state, p.clone(), Some("m".into()), None, vec![ChatMessage { role: "user".into(), content: "q".into() }]);
+        ask().await.unwrap();
+        assert_eq!(server.last("/v1/chat/completions").headers["authorization"], "Bearer old-key");
+        platform::secrets::set(&p.id, "new-key").unwrap();
+        ask().await.unwrap();
+        assert_eq!(server.last("/v1/chat/completions").headers["authorization"], "Bearer new-key");
+        let stored: String =
+            state.db.conn().query_row("SELECT group_concat(base_url || name || kind) FROM providers", [], |r| r.get(0)).unwrap();
+        assert!(!stored.contains("key"), "credentials are not in the database");
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

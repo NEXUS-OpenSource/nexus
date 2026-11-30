@@ -266,6 +266,23 @@ CREATE INDEX idx_lab_bench_runs_suite ON lab_bench_runs(suite_id, id);
     },
     // Execution hardening: a task can carry its own time limit (seconds); NULL uses the default.
     Migration { up: "ALTER TABLE tasks ADD COLUMN timeout_secs INTEGER;", down: "ALTER TABLE tasks DROP COLUMN timeout_secs;" },
+    Migration {
+        up: "ALTER TABLE tasks ADD COLUMN removed_project TEXT;
+             CREATE TRIGGER tasks_remember_removed_project BEFORE DELETE ON projects BEGIN
+                 UPDATE tasks SET removed_project = OLD.name WHERE project_id = OLD.id;
+             END;",
+        down: "DROP TRIGGER tasks_remember_removed_project; ALTER TABLE tasks DROP COLUMN removed_project;",
+    },
+    // Agent runs pin the endpoint they were created for (kind and URL, never credentials), and
+    // whether the user agreed to send code to it when it is not on this machine.
+    Migration {
+        up: "ALTER TABLE agent_runs ADD COLUMN endpoint_kind TEXT;
+             ALTER TABLE agent_runs ADD COLUMN endpoint_url TEXT;
+             ALTER TABLE agent_runs ADD COLUMN remote_ok INTEGER NOT NULL DEFAULT 0;",
+        down: "ALTER TABLE agent_runs DROP COLUMN remote_ok;
+               ALTER TABLE agent_runs DROP COLUMN endpoint_url;
+               ALTER TABLE agent_runs DROP COLUMN endpoint_kind;",
+    },
 ];
 
 impl Db {
@@ -337,13 +354,40 @@ fn backup_before_migration(conn: &Connection, path: &Path, version: i64) -> Resu
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".before-v{}", MIGRATIONS.len()));
     let backup = path.with_file_name(name);
-    if backup.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(&backup) {
+        Ok(meta) => {
+            let checked = if meta.is_file() { check_backup(&backup, version) } else { Err("Expected a regular file".into()) };
+            return checked.map_err(|e| {
+                let path = backup.display();
+                AppError::Msg(format!(
+                    "Could not verify the existing migration backup {path}: {e}. Keep the database, move the backup aside and retry."
+                ))
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     // VACUUM INTO writes a consistent copy, including anything still in the write-ahead log.
-    conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()]).map_err(|e| {
+    let destination = backup.to_str().ok_or("Cannot create the migration backup at a non-UTF-8 path")?;
+    conn.execute("VACUUM INTO ?1", [destination]).map_err(|e| {
         AppError::Msg(format!("Could not back up the database (schema {version}) before upgrading it: {e}. Nothing was changed."))
     })?;
+    Ok(())
+}
+
+/// A retry after a partially completed upgrade can legitimately have an older backup.
+fn check_backup(path: &Path, live_version: i64) -> Result<()> {
+    let copy = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version = schema_version(&copy)?;
+    if !(1..=live_version).contains(&version) {
+        return Err(AppError::Msg(format!("Unexpected backup schema {version} for live schema {live_version}")));
+    }
+    // These project columns exist from the first NEXUS schema onward.
+    copy.prepare("SELECT id, path, added_at FROM projects LIMIT 0")?;
+    let integrity: String = copy.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(AppError::Msg(integrity));
+    }
     Ok(())
 }
 
@@ -446,6 +490,49 @@ mod tests {
         Db::open(&dir.join("fresh.db")).unwrap();
         assert!(!dir.join(format!("fresh.db.before-v{}", MIGRATIONS.len())).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_backup_is_checked_before_migration() {
+        let dir = scratch();
+        let path = dir.join("nexus.db");
+        let backup = dir.join(format!("nexus.db.before-v{}", MIGRATIONS.len()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0].up).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute("INSERT INTO projects (id, name, path, added_at) VALUES ('p','Mine','/project','x')", []).unwrap();
+        }
+
+        for bytes in [b"".as_slice(), b"incomplete backup"] {
+            std::fs::write(&backup, bytes).unwrap();
+            let err = Db::open(&path).err().expect("upgrade must stop").to_string();
+            assert!(err.contains("backup") && err.contains("move"), "{err}");
+            assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+            let live = Connection::open(&path).unwrap();
+            assert_eq!(schema_version(&live).unwrap(), 1);
+            assert_eq!(live.query_row("SELECT name FROM projects", [], |row| row.get::<_, String>(0)).unwrap(), "Mine");
+        }
+
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(Db::open(&path).is_err());
+        std::fs::remove_dir(&backup).unwrap();
+
+        // An unrelated SQLite file can pass integrity_check and carry the same version.
+        {
+            let unrelated = Connection::open(&backup).unwrap();
+            unrelated.pragma_update(None, "user_version", 1).unwrap();
+        }
+        assert!(Db::open(&path).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::copy(&path, &backup).unwrap();
+        let original = std::fs::read(&backup).unwrap();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(schema_version(&db.conn()).unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Older code must not open (and so possibly damage) a database a newer version created.

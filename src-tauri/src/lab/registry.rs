@@ -276,14 +276,19 @@ async fn fetch_provider_models(state: &AppState, p: &Provider) -> Result<Vec<Fou
                 .filter_map(|m| Some((text(m, "id")?, meta_from_anthropic(m), "Reported by the Anthropic Models API")))
                 .collect())
         }
-        _ => {
+        kind => {
             let list = ai::send_json_within(get(format!("{}/models", ai::openai_base(p)))?, PROBE_TIMEOUT).await?;
             Ok(list
                 .get("data")
                 .and_then(|d| d.as_array())
                 .into_iter()
                 .flatten()
-                .filter_map(|m| Some((text(m, "id")?, meta_from_listing(m), "Listed by the endpoint, which reports no specifications")))
+                .filter_map(|m| {
+                    let id = text(m, "id")?;
+                    // Gemini lists "models/<name>"; chat requests take the bare name.
+                    let id = if kind == "gemini" { id.strip_prefix("models/").map(String::from).unwrap_or(id) } else { id };
+                    Some((id, meta_from_listing(m), "Listed by the endpoint, which reports no specifications"))
+                })
                 .collect())
         }
     }

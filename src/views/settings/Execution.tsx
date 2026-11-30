@@ -62,17 +62,28 @@ export function Execution() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    Promise.all([api.execCapabilities(), api.execSettings()])
-      .then(([c, s]) => {
-        setCaps(c);
-        setSaved(s);
-        setDraft(s);
-        setEnvText(s.allowed_env.join("\n"));
-      })
-      .catch((e) => setError(errorText(e)));
+    let active = true;
+    const load = async () => {
+      const capabilities = await api.execCapabilities();
+      if (!active) return;
+      setCaps(capabilities);
+      const settings = await api.execSettings();
+      if (!active) return;
+      setSaved(settings);
+      setDraft(settings);
+      setEnvText(settings.allowed_env.join("\n"));
+    };
+    void load().catch((e) => { if (active) setError(errorText(e)); });
+    return () => { active = false; };
   }, []);
 
-  if (!caps || !draft || !saved) return error ? <ErrorBanner message={error} /> : <Spinner />;
+  if (!caps || !draft) {
+    if (!error) return <Spinner />;
+    return <div className="space-y-3">
+      <ErrorBanner message={error} />
+      {caps && <Button onClick={() => { setDraft(caps.defaults); setEnvText(caps.defaults.allowed_env.join("\n")); }}>Review default settings</Button>}
+    </div>;
+  }
   const set = (patch: Partial<ExecSettings>) => {
     setNote(undefined);
     setDraft({ ...draft, ...patch });
@@ -157,7 +168,7 @@ export function Execution() {
       <ErrorBanner message={error} />
       <div className="flex items-center gap-3">
         <Button variant="primary" disabled={!changed || busy} onClick={() => void save()}>Save</Button>
-        {changed && <Button variant="ghost" onClick={() => { setDraft(saved); setEnvText(saved.allowed_env.join("\n")); }}>Discard changes</Button>}
+        {changed && saved && <Button variant="ghost" onClick={() => { setDraft(saved); setEnvText(saved.allowed_env.join("\n")); }}>Discard changes</Button>}
         {note && <span role="status" className="text-xs text-ok">{note}</span>}
       </div>
     </div>

@@ -41,12 +41,26 @@ pub fn create(project: &Path, dest: &Path) -> Result<String> {
 }
 
 /// Remove a workspace. Safe to call when it no longer exists.
-pub fn remove(project: &Path, dest: &Path) {
+pub fn remove(project: &Path, dest: &Path) -> Result<()> {
     let _guard = WORKTREES.lock().unwrap_or_else(|e| e.into_inner());
-    if dest.exists() && git(project, &["worktree", "remove", "--force", &crate::platform::paths::display(dest)]).is_err() {
-        let _ = fs::remove_dir_all(dest);
+    if dest.try_exists()? {
+        git(project, &["worktree", "remove", "--force", &crate::platform::paths::display(dest)])?;
     }
-    let _ = git(project, &["worktree", "prune"]);
+    Ok(())
+}
+
+/// True for `.git` and for the names Windows/NTFS resolves to the same entry: trailing dots or
+/// spaces (`.git.`, `.git `), an alternate data stream (`.git::$DATA`) and the 8.3 short name
+/// (`GIT~1`). Mirrors Git's own `is_ntfs_dotgit` (git/path.c). Checked on every platform: these
+/// names are never needed, and a workspace can sit on an NTFS volume. Without this, a model on
+/// Windows could overwrite the worktree's `.git` file and point it at a Git directory it wrote,
+/// whose config then runs commands during `git add -A` in `diff`.
+fn names_git_metadata(name: &str) -> bool {
+    let base = name.split(':').next().unwrap_or(name).trim_end_matches(['.', ' ']);
+    let short = base.as_bytes().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"git~"))
+        && base.len() > 4
+        && base.as_bytes()[4..].iter().all(u8::is_ascii_digit);
+    base.eq_ignore_ascii_case(".git") || short
 }
 
 /// Resolve a model-supplied relative path inside `root`, refusing anything that could escape it.
@@ -61,7 +75,7 @@ pub fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
     for part in candidate.components() {
         match part {
             Component::Normal(p) => {
-                if p.to_string_lossy().eq_ignore_ascii_case(".git") {
+                if names_git_metadata(&p.to_string_lossy()) {
                     return Err(refuse("Git metadata is off limits"));
                 }
                 clean.push(p);
@@ -104,12 +118,8 @@ pub fn write_file(root: &Path, relative: &str, content: &str) -> Result<()> {
 
 /// Read a workspace file for model context. Missing, binary or oversized files yield None.
 pub fn read_file(root: &Path, relative: &str, max_bytes: usize) -> Option<String> {
-    let path = safe_join(root, relative).ok()?;
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() > max_bytes || bytes.iter().take(8000).any(|b| *b == 0) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    safe_join(root, relative).ok()?;
+    crate::platform::project_files::ProjectFiles::new(root).ok()?.text(Path::new(relative), max_bytes as u64)
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -131,9 +141,12 @@ pub fn diff(root: &Path) -> Result<Diff> {
     static INDEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     // Staging here touches only the worktree's own index, never the project's.
-    git(root, &["add", "-A"])?;
-    let patch = git(root, &["diff", "--cached", "--binary", "--no-color", "HEAD"])?;
-    let files = git(root, &["diff", "--cached", "--name-status", "HEAD"])?
+    if !fs::symlink_metadata(root.join(".git"))?.is_file() {
+        return Err("Expected a linked agent worktree before staging the review diff".into());
+    }
+    git(root, &["-c", NO_HOOKS, "add", "-A"])?;
+    let patch = git(root, &["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD"])?;
+    let files = git(root, &["diff", "--cached", "--name-status", "--no-ext-diff", "--no-textconv", "HEAD"])?
         .lines()
         .filter_map(|l| {
             let (status, path) = l.split_once('\t')?;
@@ -237,6 +250,17 @@ pub mod tests {
         dir
     }
 
+    #[test]
+    fn refuses_to_remove_an_unregistered_folder() {
+        let project = repo(&[("tracked", "one")]);
+        let unrelated = temp_project(&[("keep", "two")]);
+        assert!(remove(&project, &unrelated).is_err());
+        assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "two");
+        assert!(!names_git_metadata("a日本語.rs"));
+        fs::remove_dir_all(unrelated).unwrap();
+        fs::remove_dir_all(project).unwrap();
+    }
+
     /// Starting an agent task must not run the project's Git hooks.
     #[cfg(unix)]
     #[test]
@@ -254,7 +278,7 @@ pub mod tests {
         // Control: a plain checkout in the same repository does run it.
         git(&project, &["checkout", "-q", "-b", "other"]).unwrap();
         assert!(marker.exists(), "control: the hook should run for an ordinary checkout");
-        remove(&project, &dest);
+        remove(&project, &dest).unwrap();
         fs::remove_dir_all(&project).unwrap();
     }
 
@@ -283,6 +307,39 @@ pub mod tests {
         fs::remove_dir_all(&outside).unwrap();
     }
 
+    /// Names that NTFS treats as `.git` are refused on every platform, so a model cannot replace
+    /// the worktree's `.git` file on Windows. Ordinary Git-related names stay writable.
+    #[test]
+    fn refuses_names_windows_treats_as_git_metadata() {
+        let dir = repo(&[("src/a.txt", "one\n")]);
+        for bad in [
+            ".git.",
+            ".git ",
+            ".GIT. .",
+            "src/.git./config",
+            ".git::$DATA",
+            ".git::$INDEX_ALLOCATION/config",
+            "GIT~1",
+            "src/git~1/hooks/x",
+            "Git~12",
+        ] {
+            assert!(safe_join(&dir, bad).is_err(), "{bad:?} must be refused");
+            assert!(write_file(&dir, bad, "x").is_err(), "{bad:?} must not be written");
+        }
+        for ok in [
+            ".gitignore",
+            ".gitattributes",
+            ".github/workflows/ci.yml",
+            "src/.git-blame-ignore-revs",
+            "git.txt",
+            "notes/git~notes.md",
+            "git~",
+        ] {
+            write_file(&dir, ok, "ok").unwrap_or_else(|e| panic!("{ok:?} should be writable: {e}"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// File contents with line endings as stored in Git. With `core.autocrlf=true` (the Git for
     /// Windows default) checkouts use CRLF; content is what these tests compare.
     fn text(path: &Path) -> String {
@@ -307,7 +364,7 @@ pub mod tests {
         apply(&project, &d.patch, &ws.parent().unwrap().join("scratch")).unwrap();
         assert_eq!(fs::read_to_string(project.join("a.txt")).unwrap(), "one\r\nTWO\r\nthree\r\n");
 
-        remove(&project, &ws);
+        remove(&project, &ws).unwrap();
         fs::remove_dir_all(&project).unwrap();
     }
 
@@ -350,7 +407,7 @@ pub mod tests {
         assert_eq!(text(&project.join("a.txt")), "completely different local edit\n");
         assert!(!project.join("second.txt").exists(), "a failed apply must not partially apply");
 
-        remove(&project, &ws);
+        remove(&project, &ws).unwrap();
         assert!(!ws.exists());
         fs::remove_dir_all(&project).unwrap();
     }
@@ -372,7 +429,7 @@ pub mod tests {
                 assert_eq!(result.unwrap(), 1);
             }
         }
-        remove(&project, &ws);
+        remove(&project, &ws).unwrap();
         fs::remove_dir_all(&project).unwrap();
     }
 

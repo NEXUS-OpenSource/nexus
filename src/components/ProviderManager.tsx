@@ -17,6 +17,8 @@ const PRESETS: Preset[] = [
   { label: "Other OpenAI-compatible endpoint", kind: "openai", base_url: "http://localhost:8000/v1", name: "OpenAI-compatible", model_hint: "" },
   { label: "OpenAI (remote)", kind: "openai", base_url: "https://api.openai.com/v1", name: "OpenAI", model_hint: "" },
   { label: "Anthropic (remote)", kind: "anthropic", base_url: "https://api.anthropic.com", name: "Anthropic", model_hint: "claude-opus-5-5" },
+  { label: "xAI Grok (remote)", kind: "xai", base_url: "https://api.x.ai/v1", name: "xAI", model_hint: "" },
+  { label: "Google Gemini (remote)", kind: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", name: "Gemini", model_hint: "" },
 ];
 
 const kindLabel = (kinds: KindInfo[], kind: string) => kinds.find((k) => k.kind === kind)?.label ?? kind;
@@ -57,7 +59,7 @@ function ProviderForm({ initial, kinds, onSaved, onCancel }: { initial?: Provide
       >
         <ErrorBanner message={error} />
         {!initial && (
-          <Field label="Type" hint={info?.summary}>
+          <Field label="Type" hint={info ? `${info.summary} ${info.capabilities}` : undefined}>
             <Select
               aria-label="Connection type"
               value={preset}

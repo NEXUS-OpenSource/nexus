@@ -28,7 +28,7 @@ export function useModelChoice(providers: Provider[], preselect: "default" | "lo
   const enabled = providers.filter((p) => p.enabled);
   const [providerId, setProviderId] = useState("");
   const [model, setModel] = useState("");
-  const [allowRemote, setAllowRemote] = useState(false);
+  const [approvedEndpoint, setApprovedEndpoint] = useState<string | null>(null);
   const settings = useAsync(api.labSettings, []);
   const applied = useRef(false);
 
@@ -44,6 +44,7 @@ export function useModelChoice(providers: Provider[], preselect: "default" | "lo
   }, [settings.data, enabled.length]);
 
   const provider = enabled.find((p) => p.id === providerId);
+  const allowRemote = !!provider && !provider.local && approvedEndpoint === provider.base_url;
   const problem = !providerId ? undefined
     : !provider ? "That connection is no longer available"
       : !model.trim() ? "Choose a model"
@@ -58,11 +59,11 @@ export function useModelChoice(providers: Provider[], preselect: "default" | "lo
     setProvider: (id) => {
       const p = enabled.find((x) => x.id === id);
       setProviderId(id);
-      setAllowRemote(false);
+      setApprovedEndpoint(null);
       setModel(p ? (p.id === settings.data?.default_provider_id ? settings.data?.default_model : null) ?? p.default_model ?? "" : "");
     },
     setModel,
-    setAllowRemote,
+    setAllowRemote: (allow) => setApprovedEndpoint(allow && provider ? provider.base_url : null),
     problem,
   };
 }

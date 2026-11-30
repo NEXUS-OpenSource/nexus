@@ -6,7 +6,7 @@ use crate::AppState;
 use regex::RegexBuilder;
 use serde::Serialize;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
@@ -36,8 +36,8 @@ pub struct SearchResult {
 const MAX_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Scan one file line by line without loading it whole. Returns false once the match limit is hit.
-fn search_file(re: &regex::Regex, file: &Path, mut on_match: impl FnMut(u32, &str) -> bool) -> std::io::Result<bool> {
-    let mut reader = BufReader::new(File::open(file)?);
+fn search_file(re: &regex::Regex, file: File, mut on_match: impl FnMut(u32, &str) -> bool) -> std::io::Result<bool> {
+    let mut reader = BufReader::new(file.take(MAX_SEARCH_BYTES));
     if reader.fill_buf()?.iter().take(8000).any(|b| *b == 0) {
         return Ok(true); // binary
     }
@@ -45,12 +45,15 @@ fn search_file(re: &regex::Regex, file: &Path, mut on_match: impl FnMut(u32, &st
     let mut line_no = 0u32;
     loop {
         buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
+        if reader.by_ref().take(20_001).read_until(b'\n', &mut buf)? == 0 {
             return Ok(true);
         }
         line_no += 1;
         // Extremely long lines are minified or generated data; matching them is slow and useless.
         if buf.len() > 20_000 {
+            if !buf.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
@@ -62,6 +65,7 @@ fn search_file(re: &regex::Regex, file: &Path, mut on_match: impl FnMut(u32, &st
 }
 
 pub(crate) fn search_project(re: &regex::Regex, id: &str, name: &str, root: &Path, out: &mut SearchResult) {
+    let Ok(reader) = crate::platform::project_files::ProjectFiles::new(root) else { return };
     for entry in walker(root).flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
@@ -90,7 +94,8 @@ pub(crate) fn search_project(re: &regex::Regex, id: &str, name: &str, root: &Pat
             out.files_skipped += 1;
             continue;
         }
-        let complete = search_file(re, entry.path(), |line, text| push(out, "content", line, text));
+        let Ok(file) = reader.open(Path::new(&path)) else { continue };
+        let complete = search_file(re, file, |line, text| push(out, "content", line, text));
         if matches!(complete, Ok(false)) {
             return;
         }
@@ -174,6 +179,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(out.matches.len(), 1);
         assert_eq!(out.matches[0].line, 200_001);
+    }
+
+    #[test]
+    fn giant_lines_do_not_hide_the_following_match() {
+        let contents = format!("{}\n{}\nneedle", "x".repeat(20_000), "y".repeat(2_000_000));
+        let dir = crate::projects::tests::temp_project(&[("lines.txt", &contents)]);
+        let mut out = SearchResult::default();
+        search_project(&regex::Regex::new("needle").unwrap(), "p", "test", &dir, &mut out);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].line, 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

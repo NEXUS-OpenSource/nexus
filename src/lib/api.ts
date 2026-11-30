@@ -28,7 +28,7 @@ export interface Committed { hash: string; short: string; subject: string }
 export interface Branch { name: string; commit: string; upstream: string | null; date: string; current: boolean; remote: boolean; subject: string }
 export interface Commit { hash: string; short: string; author: string; email: string; date: string; subject: string; refs: string }
 
-export type ProviderKind = "openai" | "anthropic" | "ollama" | "llamacpp";
+export type ProviderKind = "openai" | "anthropic" | "ollama" | "llamacpp" | "xai" | "gemini";
 export interface Provider {
   id: string; name: string; kind: ProviderKind; base_url: string; default_model: string | null; has_key: boolean;
   /** A disabled connection is kept but never contacted. */
@@ -47,6 +47,7 @@ export interface UsageRow { provider: string; model: string; requests: number; i
 export type TaskStatus = "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "cancelled";
 export type StepStatus = TaskStatus | "skipped";
 export interface Task {
+  removed_project: string | null;
   id: string; project_id: string | null; project_name: string | null; title: string; description: string;
   status: TaskStatus; created_at: string; updated_at: string; step_count: number; steps_done: number;
   /** This task's own time limit per step in seconds; null uses the default from Settings. */
@@ -65,6 +66,7 @@ export interface ExecSettings {
   max_running_tasks: number;
 }
 export interface ExecCapabilities {
+  defaults: ExecSettings;
   backend: string | null; os: string;
   levels: { level: ExecLevel; available: boolean; description: string }[];
 }
@@ -91,6 +93,10 @@ export interface AgentRun {
   id: string; project_id: string; project_name: string | null; title: string; outcome: string; provider_id: string;
   provider_name: string | null; model: string | null; status: AgentRunStatus; error: string | null;
   created_at: string; updated_at: string; finished_at: string | null; pending_approvals: number;
+  /** The endpoint the task is pinned to; null for tasks created before pinning, until they start. */
+  endpoint_kind: string | null; endpoint_url: string | null;
+  /** The connection no longer matches the pin (edited or removed): the task needs "Change connection". */
+  endpoint_changed: boolean;
 }
 export interface AgentStep {
   id: string; run_id: string; position: number; role: string;
@@ -127,7 +133,14 @@ export interface GenParams {
   seed: number | null; repeat_penalty: number | null; think: boolean | null;
 }
 export type ParamName = keyof GenParams;
-export interface KindInfo { kind: ProviderKind; label: string; default_url: string; needs_key: boolean; params: ParamName[]; summary: string }
+export interface KindInfo {
+  kind: ProviderKind; label: string; default_url: string; needs_key: boolean; params: ParamName[]; summary: string;
+  /** Request format NEXUS sends. */
+  wire: "openai" | "anthropic" | "ollama";
+  /** What NEXUS itself uses from this kind; the provider may offer more. */
+  capabilities: string;
+  docs_url: string;
+}
 export interface LabSettings { default_provider_id: string | null; default_model: string | null; storage_dir: string | null; params: GenParams }
 export interface Hardware { os: string; os_version: string | null; arch: string; cpu: string | null; cores: number | null; memory_bytes: number | null }
 
@@ -285,11 +298,11 @@ export const api = {
   fileContext: (projectId: string, path: string) => invoke<FileContext>("file_context", { projectId, path }),
   findContext: (projectId: string, question: string, focusPath: string | null) =>
     invoke<Source[]>("find_context", { projectId, question, focusPath }),
-  /** `allowRemote` must be true to send project excerpts to a connection that is not on this machine. */
-  askCodebase: (projectId: string, question: string, providerId: string, model: string | null, focusPath: string | null, allowRemote = false) =>
-    invoke<Answer>("ask_codebase", { projectId, question, providerId, model, focusPath, allowRemote }),
-  architectureDoc: (projectId: string, providerId: string | null, model: string | null, allowRemote = false) =>
-    invoke<string>("architecture_doc", { projectId, providerId, model, allowRemote }),
+  /** Remote project data requires the endpoint the user confirmed. */
+  askCodebase: (projectId: string, question: string, providerId: string, model: string | null, focusPath: string | null, approvedEndpoint: string | null = null) =>
+    invoke<Answer>("ask_codebase", { projectId, question, providerId, model, focusPath, approvedEndpoint }),
+  architectureDoc: (projectId: string, providerId: string | null, model: string | null, approvedEndpoint: string | null = null) =>
+    invoke<string>("architecture_doc", { projectId, providerId, model, approvedEndpoint }),
   exportText: (suggestedName: string, content: string) => invoke<string | null>("export_text", { suggestedName, content }),
   /** Make the shareable HTML report, save it where the user picks, and open it if asked. */
   saveProjectReport: (projectId: string, open: boolean) => invoke<string | null>("save_project_report", { projectId, open }),
@@ -303,6 +316,9 @@ export const api = {
   agentDecide: (runId: string, stepId: string, approved: boolean) => invoke<void>("agent_decide", { runId, stepId, approved }),
   agentPause: (runId: string) => invoke<void>("agent_pause", { runId }),
   agentResume: (runId: string) => invoke<void>("agent_resume", { runId }),
+  /** Explicitly move a stopped task to a connection's current settings; logged on the task. */
+  agentRebind: (runId: string, providerId: string, model: string | null, allowRemote: boolean) =>
+    invoke<AgentRun>("agent_rebind", { runId, providerId, model, allowRemote }),
   agentCancel: (runId: string) => invoke<void>("agent_cancel", { runId }),
   deleteAgentRun: (id: string) => invoke<void>("delete_agent_run", { id }),
   agentDiff: (runId: string) => invoke<AgentDiff>("agent_diff", { runId }),
@@ -386,8 +402,8 @@ export const api = {
   addStep: (taskId: string, title: string, command: string | null) => invoke<void>("add_step", { taskId, title, command }),
   deleteStep: (taskId: string, stepId: string) => invoke<void>("delete_step", { taskId, stepId }),
   suggestSteps: (taskId: string) => invoke<number>("suggest_steps", { taskId }),
-  planWithAi: (taskId: string, providerId: string, model: string | null) =>
-    invoke<number>("plan_with_ai", { taskId, providerId, model }),
+  planWithAi: (taskId: string, providerId: string, model: string | null, approvedEndpoint: string | null) =>
+    invoke<number>("plan_with_ai", { taskId, providerId, model, approvedEndpoint }),
   runTask: (id: string) => invoke<void>("run_task", { id }),
   cancelTask: (id: string) => invoke<void>("cancel_task", { id }),
   setTaskTimeout: (id: string, timeoutSecs: number | null) => invoke<Task>("set_task_timeout", { id, timeoutSecs }),
@@ -396,6 +412,7 @@ export const api = {
   execSettingsSet: (settings: ExecSettings) => invoke<ExecSettings>("exec_settings_set", { settings }),
   approveStep: (taskId: string, stepId: string, approved: boolean) =>
     invoke<void>("approve_step", { taskId, stepId, approved }),
+  relinkTask: (id: string, projectId: string) => invoke<void>("relink_task", { id, projectId }),
   resetTask: (id: string) => invoke<void>("reset_task", { id }),
 
   listActivity: (limit = 200) => invoke<ActivityEntry[]>("list_activity", { limit }),

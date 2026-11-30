@@ -10,6 +10,7 @@ If none of this helps, open **About & feedback** in the sidebar: it has a diagno
 | Windows: "Windows protected your PC" | **More info → Run anyway**. The installer is unsigned. |
 | Linux: the window is blank or the app does not start | Install WebKitGTK 4.1 and GTK 3; see [LINUX.md](LINUX.md). |
 | "NEXUS cannot start: NEXUS could not read its database…" | The database file is damaged or not a NEXUS database. It has not been changed. Move it aside (data folder in [INSTALLATION.md](INSTALLATION.md#where-your-data-lives)) to start fresh, or put back a `nexus.db.before-v<N>` copy. |
+| “Could not verify the existing migration backup” | Quit NEXUS. Leave the live database and its WAL files in place. Move the named backup to a separate folder for safekeeping and reopen NEXUS. Startup will create a fresh recovery copy before upgrading. |
 | "This database was created by a newer version of NEXUS" | You started an older NEXUS after a newer one. Install the newer version again. |
 
 ## Projects and the code index
