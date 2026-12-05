@@ -1,7 +1,7 @@
 import clsx from "clsx";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, Copy, Download, FileText, Network, RefreshCw, Search, Sparkles, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Workspace } from "../App";
 import { FilePreview } from "../components/FilePreview";
 import { GraphView } from "../components/GraphView";
@@ -20,23 +20,40 @@ const KINDS = ["function", "method", "class", "struct", "interface", "trait", "e
 function MapTab({ projectId, ws }: { projectId: string; ws: Workspace }) {
   const [mode, setMode] = useState("module-2");
   const [externals, setExternals] = useState(false);
-  // Start at the folder depth that shows the most dependencies while staying readable: a project
-  // whose code sits in one deep folder (src-tauri/src/…) looks like a single circle at two levels.
+  const manuallySelected = useRef(false);
+  const storageKey = `nexus.map.level.${projectId}`;
+
+  // Restore the project's saved map level, or calculate the automatic depth.
   useEffect(() => {
     let live = true;
+    manuallySelected.current = false;
+
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved && ["module-1", "module-2", "module-3", "file"].includes(saved)) {
+        setMode(saved);
+        return () => {
+          live = false;
+        };
+      }
+    } catch {
+      // Continue with automatic depth if storage is unavailable.
+    }
+
     Promise.all([1, 2, 3].map((d) => api.dependencyGraph(projectId, "module", d, false)))
       .then((graphs) => {
         let best = 1;
         graphs.forEach((g, i) => {
           if (g.nodes.length <= 36 && g.edges.length > graphs[best - 1].edges.length) best = i + 1;
         });
-        if (live) setMode(`module-${best}`);
+        if (live && !manuallySelected.current) setMode(`module-${best}`);
       })
       .catch(() => undefined);
+
     return () => {
       live = false;
     };
-  }, [projectId]);
+  }, [projectId, storageKey]);
   const [selected, setSelected] = useState<string | null>(null);
   const [copied, setCopied] = useState<string>();
   const [level, depth] = mode === "file" ? (["file", 1] as const) : (["module", Number(mode.split("-")[1])] as const);
@@ -55,7 +72,21 @@ function MapTab({ projectId, ws }: { projectId: string; ws: Workspace }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2 text-xs text-dim">
-        <Select aria-label="Graph level" className="w-64!" value={mode} onChange={(e) => setMode(e.target.value)}>
+        <Select
+  aria-label="Graph level"
+  className="w-64!"
+  value={mode}
+  onChange={(e) => {
+    const next = e.target.value;
+    manuallySelected.current = true;
+    setMode(next);
+    try {
+      localStorage.setItem(storageKey, next);
+    } catch {
+      // Keep the selection for the current session if storage is unavailable.
+    }
+  }}
+>
           <option value="module-1">Architecture map (top-level modules)</option>
           <option value="module-2">Architecture map (two levels)</option>
           <option value="module-3">Architecture map (three levels)</option>
