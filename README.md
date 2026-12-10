@@ -29,7 +29,7 @@ and lets AI agents propose changes in an isolated copy that reach your files onl
 
 ## Why NEXUS
 
-Most AI coding tools start with the agent. NEXUS starts with **understanding**, and puts every change behind your approval.
+Most AI coding tools start with an agent. NEXUS starts with **understanding**, and puts every change behind your approval.
 
 - **See the shape of a codebase in seconds, with no AI and no API key.** Modules and the imports between them, dependency cycles, the most-imported files, symbols and references, search across all your projects.
 - **Share it without sharing the code.** One click makes a self-contained HTML report — architecture graph, hotspots, dependencies, findings — with file paths and names but no source code. [See a real one](docs/assets/demo/nexus-report.html) (download it and open it in a browser). The map also copies as a Mermaid diagram that GitHub renders in READMEs and issues, and Model Lab results copy as a Markdown table — names and numbers, never code or prompts.
@@ -125,7 +125,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Roadmap
 
-Now: 0.2.1 is out; next, hands-on checks on Windows and Linux, fixes from the first users, and signed installers. Later: a Windows sandbox backend, incremental indexing, more languages in the index. The full list, and what is deliberately out of scope: [docs/ROADMAP.md](docs/ROADMAP.md).
+Now: 0.2.1 is out; next, hands-on checks on Windows and Linux, fixes from the first users, and signed installers. Later: a Windows sandbox backend, incremental indexing, more languages in the index. The full list and what is deliberately out of scope: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Feedback
 
