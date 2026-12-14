@@ -1,0 +1,10 @@
+{
+  "version": "v1.0.0",
+  "entity": {"type": "individual", "role": "maintainer", "name": "Yazhiniyan MS", "email": "yazhiniyanmss@gmail.com", "description": "Maintainer of NEXUS.", "webpageUrl": {"url": "https://github.com/yazhiniyanMS"}},
+  "projects": [{"guid": "nexus", "name": "NEXUS", "description": "Local-first desktop app that maps any codebase without AI and lets AI agents change it only through approvals. Public beta.", "webpageUrl": {"url": "https://nexus-opensource.github.io/nexus/"}, "repositoryUrl": {"url": "https://github.com/NEXUS-OpenSource/nexus"}, "licenses": ["spdx:MIT"], "tags": ["developer-tools", "code-analysis", "local-first"]}],
+  "funding": {
+    "channels": [{"guid": "bank", "type": "bank", "description": "Details shared privately; confirm with a parent or guardian."}],
+    "plans": [{"guid": "six-months", "status": "active", "name": "Six months of work", "description": "Code-signing certificates, a Windows test machine, Java indexing.", "amount": 100000, "currency": "INR", "frequency": "one-time", "channels": ["bank"]}],
+    "history": []
+  }
+}
